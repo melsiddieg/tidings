@@ -4525,16 +4525,19 @@ dependencies = [
 
 [[package]]
 name = "tidings"
-version = "0.16.1"
+version = "0.16.2"
 dependencies = [
  "ammonia",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "dom_query 0.29.0",
  "dom_smoothie",
  "encoding_rs",
  "feed-rs",
  "gif",
+ "h2",
+ "http",
  "image",
  "log",
  "lru",

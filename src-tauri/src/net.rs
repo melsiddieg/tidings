@@ -231,6 +231,9 @@ pub fn needs_consent(url: &Url) -> Error {
     Error::msg(format!("{LOCAL_CONSENT}{}", url.host_str().unwrap_or("")))
 }
 
+/// The most HTTP/2 response headers a client accepts, in bytes.
+const MAX_HEADER_LIST: u32 = 256 * 1024;
+
 fn base_builder(settings: &Settings) -> Result<ClientBuilder> {
     let mut builder = Client::builder()
         // Only the proxy set in Tidings, never the system's: without `no_proxy`,
@@ -247,6 +250,11 @@ fn base_builder(settings: &Settings) -> Result<ClientBuilder> {
         .gzip(true)
         .brotli(true)
         .deflate(true)
+        // hyper refuses HTTP/2 responses with more than 16 KB of headers, and the
+        // request fails with "stream error detected: unspecific protocol error".
+        // YouTube's pages send about 19 KB (2026-12). Chrome accepts 256 KB, and
+        // hyper's HTTP/1.1 client already accepts about 400 KB.
+        .http2_max_header_list_size(MAX_HEADER_LIST)
         .pool_idle_timeout(Duration::from_secs(60));
     if !settings.proxy.is_empty() {
         builder = builder.proxy(Proxy::all(&settings.proxy)?);
@@ -495,4 +503,34 @@ pub fn sniff_image(bytes: &[u8], content_type: &str) -> Option<String> {
         }
     };
     Some(mime.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// YouTube's pages send about 19 KB of headers. hyper's HTTP/2 client refused
+    /// more than 16 KB, so adding a YouTube channel failed with "http2 error: stream
+    /// error detected: unspecific protocol error detected".
+    #[tokio::test]
+    async fn large_http2_headers_are_accepted() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut conn = h2::server::handshake(socket).await.unwrap();
+            while let Some(Ok((_, mut respond))) = conn.accept().await {
+                let response = http::Response::builder().header("x-large", "a".repeat(40_000)).body(()).unwrap();
+                let mut body = respond.send_response(response, false).unwrap();
+                body.send_data(bytes::Bytes::from_static(b"ok"), true).unwrap();
+            }
+        });
+        // Plain HTTP/2 to a local server; the real clients add only redirect and
+        // address checks on top of `base_builder`.
+        let client = base_builder(&Settings::default()).unwrap().http2_prior_knowledge().build().unwrap();
+        let response = client.get(format!("http://{addr}/")).send().await.unwrap();
+        assert_eq!(response.version(), reqwest::Version::HTTP_2);
+        assert_eq!(response.headers()["x-large"].len(), 40_000);
+        assert_eq!(response.text().await.unwrap(), "ok");
+    }
 }

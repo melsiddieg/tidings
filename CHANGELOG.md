@@ -5,6 +5,15 @@ All notable changes to Tidings are listed here. Versions follow
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-01
+
+### Fixed
+- Adding a YouTube channel or video by its page address failed with "http2 error:
+  stream error detected: unspecific protocol error detected". YouTube's pages now
+  send about 19 KB of headers, and the HTTP library Tidings uses refused more than
+  16 KB over HTTP/2. Tidings now accepts up to 256 KB, as Chrome does. Existing
+  YouTube feeds were not affected: the feed server sends small headers.
+
 ## [0.16.1] - 2026-11-28
 
 ### Changed
@@ -618,7 +627,8 @@ First release.
 - macOS 11+ (universal: Apple silicon and Intel).
 - Linux x86_64: `.deb`, `.rpm`, AppImage and a portable tarball (glibc 2.34+).
 
-[Unreleased]: https://github.com/melsiddieg/tidings/compare/v0.16.1...HEAD
+[Unreleased]: https://github.com/melsiddieg/tidings/compare/v0.16.2...HEAD
+[0.16.2]: https://github.com/melsiddieg/tidings/compare/v0.16.1...v0.16.2
 [0.16.1]: https://github.com/melsiddieg/tidings/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/melsiddieg/tidings/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/melsiddieg/tidings/compare/v0.15.0...v0.15.1
