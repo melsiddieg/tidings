@@ -31,8 +31,9 @@ The `tauri` crate and the `@tauri-apps/api` npm package must share major.minor
 - `src-tauri/src/` — `commands.rs` (IPC surface), `db.rs` (all SQL), `feeds.rs` (fetch, parse,
   store, favicons; `parse_raw` retries without empty text elements, which feed-rs 3.0 refuses), `sanitize.rs` (ammonia cleaning, tracker removal, image proxy rewrite),
   `protocol.rs` (`tidings://` image proxy and icons), `images.rs` (re-encodes every image
-  in Rust before the web view sees it; draws SVG in a helper process), `brief.rs` (AI briefs by a local model), `translate.rs` (translation into English
-  or Arabic by the same model), `rules.rs` (filter rules on new articles), `updates.rs` (security check: versions of Tidings,
+  in Rust before the web view sees it; draws SVG in a helper process), `plugins/` (built-in plugins, see below;
+  `plugins/ai/brief.rs` writes AI briefs by a local model and `plugins/ai/translate.rs`
+  translates into English or Arabic with the same model), `rules.rs` (filter rules on new articles), `updates.rs` (security check: versions of Tidings,
   yt-dlp and WebKitGTK, and what to run to update them), `net.rs` (HTTP clients, private-address
   checks), `reader.rs` (reader mode), `opml.rs`, `discover.rs` (finds the feed of a page: `<link>` tags,
   links that look like feeds, the home page, common paths, and `site_feeds` for YouTube, Reddit,
@@ -50,6 +51,22 @@ The `tauri` crate and the `@tauri-apps/api` npm package must share major.minor
   restoring; extend them when you add a table or a column.
 - `src/lib/store.svelte.ts` holds UI state and actions; components in `src/components/`.
   `src/lib/filters.ts` has the feed type list and the date range presets (`rangeBounds`).
+- Built-in plugins: features compiled into Tidings that do nothing until the user turns
+  them on in Settings → Plugins. There is one, Local AI (`ai`). A plugin has two halves:
+  - Rust: `src-tauri/src/plugins/<id>/`, listed in `plugins::ALL` with its name, what it
+    does and what it sends where (`privacy`, shown next to its switch). Every command it
+    adds starts with `plugins::require(&settings, ID)`, so it refuses while the plugin is
+    off. Its settings are one JSON row, `plugin.<id>` in `settings`
+    (`plugins::config`, `plugins::save_config`), not fields of `Settings`. Work that runs
+    on after a command returns must stop in `plugins::stop` when the plugin is turned off
+    or a backup is restored.
+  - UI: `src/plugins/<id>/`, listed in `src/plugins/index.ts`. It fills the places in
+    `src/plugins/types.ts` (`UiPlugin`): its settings, list header buttons, an article
+    extension (toolbar buttons, a title or text shown instead of the article's, keyboard
+    commands), tab views and keys. It calls its commands with `call` from `lib/api.ts`.
+  `Settings::plugins` lists the ids that are on; `settings::restored` keeps the current
+  list, so a backup never turns a plugin on, and a restore does not copy `plugin.<id>`
+  rows. A plugin is held to every rule in this file; being a plugin does not loosen any.
 - Article filters all go through `db::where_clause` (scope, read state, search, `DateRange`,
   feed type inside the scope, language), so the list, "mark all as read" and ID lists always
   agree. Extend it there, not per query.
@@ -144,13 +161,13 @@ The `tauri` crate and the `@tauri-apps/api` npm package must share major.minor
   when the user clicks "Find on PeerTube", never automatically.
 - Keep UI permissions in `src-tauri/capabilities/default.json` minimal. File dialogs and file
   access happen in Rust commands, not in the UI.
-- AI briefs (`brief.rs`) use only a model server on this computer or the local network.
+- AI briefs (`plugins/ai/brief.rs`) use only a model server on this computer or the local network.
   Requests to it go through `Net::local_model`, which checks the address
   (`net::check_local_model`: no public hosts; with a proxy, IPs and `localhost` only) and
   never uses the proxy or follows redirects. Do not add cloud AI providers. Send the model
   only titles, feed names, dates and excerpts; keep its answer JSON that cites article
   numbers, drop citations of articles that were not sent, and show its text as plain text.
-- Translations (`translate.rs`) use the same server through `brief::post`, only when the
+- Translations (`plugins/ai/translate.rs`) use the same server through `brief::post`, only when the
   user clicks Translate. Send the article's text as plain text, one passage at a time, and
   show the answer as plain text (Svelte text, never `{@html}`). The article's images go
   between the paragraphs through `translate::layout`, which takes them from the stored

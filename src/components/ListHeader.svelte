@@ -3,6 +3,7 @@
   import Icon from '../lib/Icon.svelte';
   import FeedIcon from './FeedIcon.svelte';
   import { store } from '../lib/store.svelte';
+  import { pluginsOn } from '../plugins';
   import type { Filter, Settings } from '../lib/types';
   import { DATE_PRESETS, languageLabel, languageName, rangeLabel, typeInfo } from '../lib/filters';
   import { countLabel } from '../lib/util';
@@ -130,7 +131,7 @@
       { label: 'Newest first', checked: !store.oldestFirst, action: () => store.setOldestFirst(false) },
       { label: 'Oldest first', checked: store.oldestFirst, action: () => store.setOldestFirst(true) },
       { separator: true },
-      { label: 'Save this search…', icon: 'search', action: () => (store.dialog = { kind: 'save-search', id: null, title: store.briefTitle() }) },
+      { label: 'Save this search…', icon: 'search', action: () => (store.dialog = { kind: 'save-search', id: null, title: store.listTitle() }) },
     ]);
   }
 </script>
@@ -151,13 +152,9 @@
       </div>
     </div>
     <div class="actions">
-      <button
-        class="icon-btn"
-        title={store.aiReady ? `Write a brief of these articles with ${store.settings.aiModel}, on this computer` : 'AI briefs: set up a local model'}
-        onclick={() => store.makeBrief()}
-      >
-        <Icon name="sparkles" size={16} />
-      </button>
+      {#each pluginsOn() as p (p.id)}
+        {#if p.ListTools}<p.ListTools />{/if}
+      {/each}
       <button class="icon-btn" title="Mark all as read (Shift+A)" onclick={() => store.markAllRead()} disabled={store.scopeUnread === 0}>
         <Icon name="check-check" size={17} />
       </button>

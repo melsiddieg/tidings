@@ -38,19 +38,9 @@ pub struct Settings {
     pub concurrency: u32,
     /// External video player: empty finds mpv or IINA, else a program name or path.
     pub video_player: String,
-    /// AI briefs (brief.rs): "" (off), "ollama", or "openai" for a server with an
-    /// OpenAI-style API (LM Studio, llama.cpp). Only on this computer or the local network.
-    pub ai_provider: String,
-    /// The model server's address. Empty uses the provider's usual local address.
-    pub ai_endpoint: String,
-    /// The model's name on that server.
-    pub ai_model: String,
-    /// The model that translates articles (translate.rs), on the same server. Empty
-    /// uses `ai_model`.
-    pub translate_model: String,
-    /// The language articles are translated into: "en" (Chinese and Arabic articles)
-    /// or "ar" (articles in any other language).
-    pub translate_to: String,
+    /// The built-in plugins that are on, by id (`plugins::ALL`). Each is off until
+    /// the user turns it on. Plugins keep their own settings apart from these.
+    pub plugins: Vec<String>,
 }
 
 impl Default for Settings {
@@ -76,11 +66,7 @@ impl Default for Settings {
             dock_badge: true,
             concurrency: 6,
             video_player: String::new(),
-            ai_provider: String::new(),
-            ai_endpoint: String::new(),
-            ai_model: String::new(),
-            translate_model: String::new(),
-            translate_to: "en".into(),
+            plugins: Vec::new(),
         }
     }
 }
@@ -106,7 +92,6 @@ impl Settings {
         self.reader_font = pick(&self.reader_font, &["serif", "sans", "mono"], "serif");
         self.reader_size = self.reader_size.clamp(13, 28);
         self.view_mode = pick(&self.view_mode, &["widescreen", "normal", "combined"], "widescreen");
-        self.translate_to = pick(&self.translate_to, &["en", "ar"], "en");
         self.concurrency = self.concurrency.clamp(1, 16);
 
         self.proxy = self.proxy.trim().to_string();
@@ -131,23 +116,7 @@ impl Settings {
             return Err(Error::msg("The video player path contains invalid characters"));
         }
 
-        self.ai_provider = self.ai_provider.trim().to_string();
-        if !matches!(self.ai_provider.as_str(), "" | "ollama" | "openai") {
-            self.ai_provider = String::new();
-        }
-        self.ai_model = self.ai_model.trim().to_string();
-        self.translate_model = self.translate_model.trim().to_string();
-        for model in [&self.ai_model, &self.translate_model] {
-            if model.chars().any(|c| c.is_control()) || model.len() > 300 {
-                return Err(Error::msg("The model name contains invalid characters"));
-            }
-        }
-        self.ai_endpoint = self.ai_endpoint.trim().trim_end_matches('/').to_string();
-        if !self.ai_endpoint.is_empty() {
-            let url = url::Url::parse(&self.ai_endpoint)
-                .map_err(|_| Error::msg("The model server address is not a valid URL"))?;
-            crate::net::check_local_model(&url, !self.proxy.is_empty())?;
-        }
+        self.plugins = crate::plugins::known(&self.plugins);
 
         self.user_agent = self.user_agent.trim().to_string();
         if self.user_agent.is_empty() {
@@ -157,20 +126,6 @@ impl Settings {
             return Err(Error::msg("The user agent contains invalid characters"));
         }
         Ok(self)
-    }
-}
-
-impl Settings {
-    /// The model server for briefs, or None when briefs are off.
-    pub fn ai_server(&self) -> Option<url::Url> {
-        let default = match self.ai_provider.as_str() {
-            "ollama" => "http://127.0.0.1:11434",
-            // LM Studio's usual port; llama.cpp's llama-server uses 8080.
-            "openai" => "http://127.0.0.1:1234",
-            _ => return None,
-        };
-        let address = if self.ai_endpoint.is_empty() { default } else { &self.ai_endpoint };
-        url::Url::parse(address).ok()
     }
 }
 
@@ -197,7 +152,15 @@ pub fn load(conn: &Connection) -> Loaded {
         // A new installation.
         Ok(None) => Loaded { settings: Settings::default(), offline: None },
         Ok(Some(json)) => match serde_json::from_str::<Settings>(&json) {
-            Ok(settings) => settings.repaired(),
+            Ok(mut settings) => {
+                // Saved before plugins existed (0.16 and older): the AI settings move
+                // to the plugin, which stays on if it was in use.
+                let saved = serde_json::from_str::<serde_json::Value>(&json).unwrap_or_default();
+                if saved.get("plugins").is_none() {
+                    settings.plugins = crate::plugins::upgrade(conn, &saved);
+                }
+                settings.repaired()
+            }
             Err(_) => unreadable(),
         },
         Err(_) => unreadable(),
@@ -211,7 +174,8 @@ pub fn load(conn: &Connection) -> Loaded {
 /// and "HTTPS only" and removing trackers stay on: the backup may come from a time
 /// or a computer without them, and restoring it must not start direct connections
 /// (Tor). The video player stays too: it names a program on this computer, and a
-/// backup file must not choose which program Tidings starts.
+/// backup file must not choose which program Tidings starts. So do the plugins that
+/// are on: a backup never turns one on (their own settings stay as well).
 pub fn restored(json: Option<&str>, current: &Settings) -> Loaded {
     let Some(saved) = json.and_then(|json| serde_json::from_str::<Settings>(json).ok()) else {
         return Loaded { settings: current.clone(), offline: None };
@@ -221,6 +185,7 @@ pub fn restored(json: Option<&str>, current: &Settings) -> Loaded {
         https_only: saved.https_only || current.https_only,
         strip_tracking: saved.strip_tracking || current.strip_tracking,
         video_player: current.video_player.clone(),
+        plugins: current.plugins.clone(),
         ..saved
     };
     merged.repaired()
@@ -236,10 +201,6 @@ impl Settings {
         }
         let defaults = Settings::default();
         let rest = Settings {
-            ai_provider: defaults.ai_provider,
-            ai_endpoint: defaults.ai_endpoint,
-            ai_model: defaults.ai_model,
-            translate_model: defaults.translate_model,
             video_player: defaults.video_player,
             user_agent: defaults.user_agent,
             ..self

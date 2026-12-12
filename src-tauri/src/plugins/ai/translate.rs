@@ -1,7 +1,7 @@
 //! Translation of articles by the local model that writes AI briefs (brief.rs):
 //! Ollama, or a server with an OpenAI-style API, on this computer or the local
 //! network. Never a cloud service. Into English (Chinese and Arabic articles) or
-//! into Arabic (articles in any other language); `Settings::translate_to` picks
+//! into Arabic (articles in any other language); `Config::translate_to` picks
 //! the usual one.
 //!
 //! - Only when the user asks (the Translate button), one article at a time. A new
@@ -20,12 +20,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::brief::{self, Kind, Server};
+use super::brief::{self, Kind, Server};
+use super::Config;
 use crate::error::{Error, Result};
 use crate::language::{is_arabic_letter, is_han, is_kana};
 use crate::net::Net;
 use crate::sanitize::{self, Piece};
-use crate::settings::Settings;
 
 /// Longer paragraphs are sent in parts, cut after a sentence. A small model keeps
 /// the meaning better in short passages.
@@ -316,18 +316,18 @@ pub fn stop() {
 /// paragraph's index. Parts already in `lang` are kept as they are.
 pub async fn translate(
     net: &Net,
-    settings: &Settings,
+    config: &Config,
     lang: Lang,
     title: &str,
     paragraphs: &[String],
     mut progress: impl FnMut(Option<usize>, &str),
 ) -> Result<Translation> {
-    let mut server = brief::server(settings)?;
-    if !settings.translate_model.is_empty() {
-        server.model = settings.translate_model.clone();
+    let mut server = brief::server(config)?;
+    if !config.translate_model.is_empty() {
+        server.model = config.translate_model.clone();
     }
     if server.model.is_empty() {
-        return Err(Error::msg("Choose a model for translations in Settings → Local AI."));
+        return Err(Error::msg("Choose a model for translations in Settings → Plugins → Local AI."));
     }
     let me = CURRENT.fetch_add(1, Ordering::SeqCst) + 1;
     let run = |text: &str| {

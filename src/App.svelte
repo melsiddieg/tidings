@@ -10,7 +10,6 @@
   import ContextMenu from './components/ContextMenu.svelte';
   import ImportOpmlDialog from './components/ImportOpmlDialog.svelte';
   import Toasts from './components/Toasts.svelte';
-  import BriefView from './components/BriefView.svelte';
   import PlayerBar from './components/PlayerBar.svelte';
   import { player } from './lib/player.svelte';
   import AddFeedDialog from './components/AddFeedDialog.svelte';
@@ -24,9 +23,11 @@
   import SaveSearchDialog from './components/SaveSearchDialog.svelte';
   import RestoreDialog from './components/RestoreDialog.svelte';
   import ExportStarredDialog from './components/ExportStarredDialog.svelte';
+  import { keyCommand, startPlugins, tabView } from './plugins';
 
-  onMount(() => {
-    store.init();
+  onMount(async () => {
+    await store.init();
+    startPlugins();
   });
 
   // Unread count on the dock / launcher icon.
@@ -151,9 +152,6 @@
       case 'i':
         store.send('images');
         break;
-      case 't':
-        store.send('translate');
-        break;
       case 'c':
         store.send('copy-link');
         break;
@@ -190,8 +188,12 @@
       case 'ArrowLeft':
       case 'ArrowRight':
         return;
-      default:
-        return;
+      default: {
+        // Keys of the plugins that are on, such as T for Translate.
+        const command = keyCommand(key);
+        if (!command) return;
+        store.send(command);
+      }
     }
     e.preventDefault();
   }
@@ -222,8 +224,9 @@
           <Workspace />
         {:else if tab.kind === 'article'}
           <ArticleView articleId={tab.articleId} mode="tab" tabId={tab.id} active={tab.id === store.activeTabId} />
-        {:else if tab.kind === 'brief'}
-          <BriefView {tab} />
+        {:else if tab.kind === 'plugin'}
+          {@const view = tabView(tab)}
+          {#if view}<view.View {tab} />{/if}
         {:else}
           <ReaderTab {tab} active={tab.id === store.activeTabId} />
         {/if}

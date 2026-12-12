@@ -3,7 +3,6 @@ import { api, errorText, on, setMediaBase } from './api';
 import type {
   AppInfo,
   ArticleItem,
-  BriefInfo,
   ComponentCheck,
   DateRange,
   Dialog,
@@ -22,11 +21,11 @@ import type {
   Scope,
   SearchState,
   Settings,
+  PluginTab,
   Tab,
   Tree,
   TreeSort,
   ImportLayout,
-  TranslateLang,
   VideoPlayer,
 } from './types';
 import { buildTree, childRef, flattenFeeds, folderOptions, hostOf, isVideoLink, sameItem } from './util';
@@ -68,11 +67,7 @@ export const DEFAULT_SETTINGS: Settings = {
   dockBadge: true,
   concurrency: 6,
   videoPlayer: '',
-  aiProvider: '',
-  aiEndpoint: '',
-  aiModel: '',
-  translateModel: '',
-  translateTo: 'en',
+  plugins: [],
 };
 
 // UI preferences that are not worth a database round trip live in localStorage.
@@ -122,16 +117,6 @@ class Store {
   private markAnchor: string | null = null;
   /** The external video player, or null when none is found. */
   videoPlayer = $state<VideoPlayer | null>(null);
-  /** AI briefs are set up: a local model server and a model (Settings → Local AI). */
-  aiReady = $derived(this.settings.aiProvider !== '' && this.settings.aiModel.trim() !== '');
-  /** Translations are set up: the same server, and a model for them or for briefs. */
-  translateReady = $derived(this.settings.aiProvider !== '' && (this.settings.translateModel.trim() || this.settings.aiModel.trim()) !== '');
-  /** Articles translated in this session, and into which language: they show
-   *  translated when opened again. */
-  translated = new Map<number, TranslateLang>();
-  /** Brief tabs whose brief is being written, and the error of each that failed. */
-  briefsRunning = $state<string[]>([]);
-  briefErrors = $state<Record<string, string>>({});
   /** The security check in Settings (updates.rs), and when it last went online. */
   components = $state<ComponentCheck[] | null>(null);
   componentsCheckedOnline = $state<number | null>(null);
@@ -835,8 +820,17 @@ class Store {
   // -------------------------------------------------------------------------
 
   private restoreTabs() {
-    // A brief that was still being written when the app closed is gone.
-    const saved = local.get<Tab[]>('tabs', []).filter((t) => t.kind !== 'main' && !(t.kind === 'brief' && t.briefId == null));
+    const saved = local
+      .get<(Tab | { id: string; kind: 'brief'; briefId: number | null; title: string })[]>('tabs', [])
+      // Brief tabs from 0.16 and older: now the Local AI plugin's.
+      .map((t): Tab =>
+        t.kind === 'brief'
+          ? { id: t.id, kind: 'plugin', plugin: 'ai', view: 'brief', title: t.title, transient: t.briefId == null, data: { briefId: t.briefId } }
+          : t,
+      )
+      // A plugin tab opens again only while its plugin is on, and unless it was
+      // transient (a brief still being written when the app closed is gone).
+      .filter((t) => t.kind !== 'main' && !(t.kind === 'plugin' && (t.transient || !this.pluginOn(t.plugin))));
     this.tabs = [MAIN_TAB, ...saved];
     const active = local.get<string>('activeTab', 'main');
     this.activeTabId = this.tabs.some((t) => t.id === active) ? active : 'main';
@@ -847,7 +841,8 @@ class Store {
     local.set('activeTab', this.activeTabId);
   }
 
-  private insertTab(tab: Tab, background: boolean) {
+  /** Opens `tab` after the active one; plugins open their tabs with it. */
+  openTab(tab: Tab, background: boolean) {
     const at = this.tabs.findIndex((t) => t.id === this.activeTabId);
     const tabs = [...this.tabs];
     tabs.splice(at + 1, 0, tab);
@@ -864,7 +859,7 @@ class Store {
       return;
     }
     const item = this.articles.find((a) => a.id === id);
-    this.insertTab(
+    this.openTab(
       {
         id: `a${id}-${Date.now().toString(36)}`,
         kind: 'article',
@@ -883,7 +878,7 @@ class Store {
       if (!background) this.activateTab(existing.id);
       return;
     }
-    this.insertTab({ id: `w${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, kind: 'web', url, title: title ?? url }, background);
+    this.openTab({ id: `w${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, kind: 'web', url, title: title ?? url }, background);
   }
 
   /** Handles a click on a link inside article content. */
@@ -978,12 +973,14 @@ class Store {
     this.persistTabs();
   }
 
-  // -------------------------------------------------------------------------
-  // AI briefs (brief.rs): written by a local model, shown in tabs
-  // -------------------------------------------------------------------------
+  /** Changes a tab and keeps the change for the next start. */
+  updateTab(id: string, patch: Partial<PluginTab>) {
+    this.tabs = this.tabs.map((t) => (t.id === id && t.kind === 'plugin' ? { ...t, ...patch } : t));
+    this.persistTabs();
+  }
 
   /** A name for what the list shows: "Canadian News · Unread · Last 24 hours". */
-  briefTitle(): string {
+  listTitle(): string {
     const parts = [this.scopeTitle];
     if (this.typeFilter) parts.push(typeInfo(this.typeFilter).label);
     if (this.languageFilter) parts.push(languageName(this.languageFilter));
@@ -993,55 +990,25 @@ class Store {
     return parts.join(' · ');
   }
 
-  /** Writes a brief of what the list shows now, in a new tab. */
-  makeBrief() {
-    if (!this.aiReady) {
-      this.dialog = { kind: 'settings', section: 'ai' };
-      return;
-    }
-    const tab: Tab = { id: `b${Date.now().toString(36)}`, kind: 'brief', briefId: null, title: this.briefTitle(), query: this.listQuery(0) };
-    this.insertTab(tab, false);
-    this.runBrief(tab.id);
+  // -------------------------------------------------------------------------
+  // Plugins (src/plugins): each is off until the user turns it on
+  // -------------------------------------------------------------------------
+
+  pluginOn(id: string): boolean {
+    return this.settings.plugins.includes(id);
   }
 
-  /** Writes the brief of a brief tab (again). */
-  async runBrief(tabId: string) {
-    const tab = this.tabs.find((t) => t.id === tabId);
-    if (!tab || tab.kind !== 'brief' || !tab.query || this.briefsRunning.includes(tabId)) return;
-    this.briefsRunning = [...this.briefsRunning, tabId];
-    const { [tabId]: _old, ...errors } = this.briefErrors;
-    this.briefErrors = errors;
-    try {
-      const brief = await api.makeBrief($state.snapshot(tab.query), tab.title);
-      this.tabs = this.tabs.map((t) => (t.id === tabId && t.kind === 'brief' ? { ...t, briefId: brief.id } : t));
+  /** Turns a plugin on or off. Its tabs close when it is turned off. */
+  async setPlugin(id: string, on: boolean): Promise<boolean> {
+    const plugins = this.settings.plugins.filter((p) => p !== id);
+    if (!(await this.updateSettings({ plugins: on ? [...plugins, id] : plugins }))) return false;
+    if (!on) {
+      const tabs = this.tabs.filter((t) => !(t.kind === 'plugin' && t.plugin === id));
+      if (!tabs.some((t) => t.id === this.activeTabId)) this.activeTabId = 'main';
+      this.tabs = tabs;
       this.persistTabs();
-    } catch (err) {
-      this.briefErrors = { ...this.briefErrors, [tabId]: errorText(err) };
-    } finally {
-      this.briefsRunning = this.briefsRunning.filter((id) => id !== tabId);
     }
-  }
-
-  /** Writes a stored brief again, from the same articles, in its tab. */
-  rewriteBrief(tabId: string, query: ListQuery) {
-    this.tabs = this.tabs.map((t) => (t.id === tabId && t.kind === 'brief' ? { ...t, briefId: null, query } : t));
-    this.runBrief(tabId);
-  }
-
-  /** Opens a stored brief, or its tab if it is open. */
-  openBrief(info: BriefInfo) {
-    const existing = this.tabs.find((t) => t.kind === 'brief' && t.briefId === info.id);
-    if (existing) return this.activateTab(existing.id);
-    this.insertTab({ id: `b${info.id}-${Date.now().toString(36)}`, kind: 'brief', briefId: info.id, title: info.title }, false);
-  }
-
-  async deleteBrief(tabId: string, id: number) {
-    try {
-      await api.deleteBrief(id);
-      this.closeTab(tabId);
-    } catch (err) {
-      this.error(err);
-    }
+    return true;
   }
 
   closeTab(id: string) {

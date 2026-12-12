@@ -5,6 +5,16 @@ All notable changes to Tidings are listed here. Versions follow
 
 ## [Unreleased]
 
+### Changed
+- AI briefs and translations are now the **Local AI** plugin, in the new Settings →
+  Plugins section. Plugins are part of Tidings but do nothing until you turn them on;
+  each shows what it does and what it sends where. Turning Local AI off removes the
+  brief and Translate buttons, closes brief tabs and stops a translation under way. If
+  you had chosen a model server before, Local AI stays on and keeps its settings.
+- A backup no longer carries the model server and models: plugins and their settings
+  stay as they are on this computer when you restore, and a backup never turns a
+  plugin on.
+
 ## [0.16.2] - 2026-12-01
 
 ### Fixed

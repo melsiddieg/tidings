@@ -113,16 +113,7 @@ export interface ArticleDetail {
   hasFullText: boolean;
   enclosureUrl: string | null;
   enclosureType: string | null;
-  /** Mostly Chinese. */
-  chinese: boolean;
-  /** "zh" (Chinese), "ar" (Arabic) or "" (another language), for the translations offered. */
-  language: '' | 'zh' | 'ar';
-  /** Where a translation's paragraphs and the article's images go (articles that can be translated). */
-  translationLayout: TranslationBlock[];
 }
-
-/** A paragraph of a translation by its index, or one of the article's images as cleaned HTML. */
-export type TranslationBlock = { kind: 'text'; index: number } | { kind: 'image'; html: string };
 
 /** A feed's newest article and article count, for Feed health. */
 /** What a backup holds, shown before it is restored (backup.rs). */
@@ -191,30 +182,6 @@ export interface Rule {
   action: 'read' | 'star' | 'delete';
   /** Articles the rule matched so far. */
   hits: number;
-}
-
-/** The language of a translation: English or Arabic. */
-export type TranslateLang = 'en' | 'ar';
-
-/** An article translated by the local model (translate.rs). */
-export interface Translation {
-  title: string;
-  paragraphs: string[];
-  model: string;
-  /** The article was longer than what was translated. */
-  cut: boolean;
-  lang: TranslateLang;
-}
-
-/** One part of a translation while the model works ("translation-part" event). */
-export interface TranslationPart {
-  articleId: number;
-  full: boolean;
-  lang: TranslateLang;
-  /** null for the title, else the paragraph's index. */
-  index: number | null;
-  total: number;
-  text: string;
 }
 
 export interface ReaderPage {
@@ -298,14 +265,8 @@ export interface Settings {
   concurrency: number;
   /** External video player: empty = find mpv or IINA, else a program name or path. */
   videoPlayer: string;
-  /** AI briefs: '' (off), 'ollama' or 'openai' (LM Studio, llama.cpp). Local servers only. */
-  aiProvider: '' | 'ollama' | 'openai';
-  aiEndpoint: string;
-  aiModel: string;
-  /** The model that translates articles; empty uses aiModel. */
-  translateModel: string;
-  /** The usual translation language: English (Chinese and Arabic articles) or Arabic (all others). */
-  translateTo: TranslateLang;
+  /** The built-in plugins that are on, by id (src/plugins/index.ts). Each is off until turned on. */
+  plugins: string[];
 }
 
 /** A PeerTube video file chosen by src-tauri/src/peertube.rs. */
@@ -403,35 +364,31 @@ export interface RefreshProgress {
   total: number;
 }
 
-/** A stored AI brief, without its body (brief.rs). */
-export interface BriefInfo {
-  id: number;
-  createdAt: number;
+/** A tab that a plugin opens and shows (`UiPlugin.tabs[view]`). */
+export interface PluginTab {
+  id: string;
+  kind: 'plugin';
+  plugin: string;
+  view: string;
   title: string;
-  model: string;
+  /** Not opened again after a restart, such as a brief still being written. */
+  transient?: boolean;
+  data: Record<string, unknown>;
 }
 
-export interface BriefSource {
-  id: number;
-  feedId: number;
-  feed: string;
-  title: string;
-  published: number;
-}
-
-export interface Brief extends BriefInfo {
-  /** The article filter it was written from. */
-  query: ListQuery;
-  sections: { title: string; points: { text: string; sources: number[] }[] }[];
-  sources: BriefSource[];
-  articlesUsed: number;
-  articlesTotal: number;
-  seconds: number;
+/** A built-in plugin, for Settings → Plugins (src-tauri/src/plugins). */
+export interface PluginInfo {
+  id: string;
+  name: string;
+  description: string;
+  /** What it sends where. */
+  privacy: string;
+  on: boolean;
 }
 
 export type Tab =
   | { id: string; kind: 'main' }
-  | { id: string; kind: 'brief'; briefId: number | null; title: string; query?: ListQuery }
+  | PluginTab
   | { id: string; kind: 'article'; articleId: number; feedId: number | null; title: string }
   | { id: string; kind: 'web'; url: string; title: string };
 

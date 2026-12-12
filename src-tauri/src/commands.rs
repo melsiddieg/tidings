@@ -7,7 +7,6 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::backup;
-use crate::brief;
 use crate::db::{self, ArticleItem, ArticleRow, Counts, FeedPatch, Item, ListQuery, Scope, Tree};
 use crate::discover::{self, Candidate};
 use crate::error::{Error, Result};
@@ -17,10 +16,10 @@ use crate::files;
 use crate::net;
 use crate::opml::{self, ImportPreview, ImportStats, Layout};
 use crate::peertube;
+use crate::plugins;
 use crate::reader;
 use crate::rules::Rule;
 use crate::sanitize;
-use crate::translate;
 use crate::settings::Settings;
 use crate::state::AppState;
 use crate::updates;
@@ -46,25 +45,12 @@ pub struct ArticleDetail {
     pub has_full_text: bool,
     pub enclosure_url: Option<String>,
     pub enclosure_type: Option<String>,
-    /// The article is mostly Chinese.
-    pub chinese: bool,
-    /// "zh" (Chinese), "ar" (Arabic) or "" (another language): the UI offers the
-    /// translations that fit it and `Settings::translate_to`.
-    pub language: &'static str,
-    /// In the article view: where a translation's paragraphs and the article's images
-    /// go (`translate::layout`). Every article can be translated, into Arabic at
-    /// least. Empty in the combined view.
-    pub translation_layout: Vec<translate::Block>,
 }
 
-/// `layout`: fill `translation_layout`, for the article view.
-fn detail(row: ArticleRow, load_images: bool, full_text: bool, layout: bool) -> ArticleDetail {
+fn detail(row: ArticleRow, load_images: bool, full_text: bool) -> ArticleDetail {
     let use_full = full_text && row.full_content.is_some();
     let source = if use_full { row.full_content.as_deref() } else { row.content.as_deref() };
     let rendered = sanitize::render(source.unwrap_or(""), load_images);
-    let text = sanitize::plain_text(&rendered.html);
-    let language = translate::language(&format!("{} {}", row.title, text.chars().take(2_000).collect::<String>()));
-    let translation_layout = if layout { translate::layout(source.unwrap_or(""), load_images) } else { Vec::new() };
     ArticleDetail {
         id: row.id,
         feed_id: row.feed_id,
@@ -81,15 +67,7 @@ fn detail(row: ArticleRow, load_images: bool, full_text: bool, layout: bool) -> 
         has_full_text: row.full_content.is_some(),
         enclosure_url: row.enclosure_url,
         enclosure_type: row.enclosure_type,
-        chinese: language == "zh",
-        language,
-        translation_layout,
     }
-}
-
-/// The language articles are usually translated into.
-fn translate_to(settings: &crate::settings::Settings) -> translate::Lang {
-    translate::Lang::from_code(&settings.translate_to).unwrap_or_default()
 }
 
 fn spawn_refresh(app: &AppHandle, state: &Arc<AppState>, ids: Vec<i64>) {
@@ -133,7 +111,7 @@ pub fn list_articles_full(
     let conn = state.db();
     let ids = db::list_article_ids(&conn, &query)?;
     ids.into_iter()
-        .map(|id| db::article(&conn, id).map(|row| detail(row, load, false, false)))
+        .map(|id| db::article(&conn, id).map(|row| detail(row, load, false)))
         .collect()
 }
 
@@ -146,7 +124,7 @@ pub fn get_article(
 ) -> Result<ArticleDetail> {
     let settings = state.settings();
     let row = db::article(&state.db(), id)?;
-    Ok(detail(row, load_images.unwrap_or(settings.load_images), full_text.unwrap_or(false), true))
+    Ok(detail(row, load_images.unwrap_or(settings.load_images), full_text.unwrap_or(false)))
 }
 
 /// Downloads the linked web page and extracts the full article (reader mode).
@@ -170,7 +148,7 @@ pub async fn fetch_full_text(
         db::save_full_content(&*state.db_since(generation)?, id, &extracted.html)?;
     }
     let row = db::article(&state.db(), id)?;
-    Ok(detail(row, load_images.unwrap_or(settings.load_images), true, true))
+    Ok(detail(row, load_images.unwrap_or(settings.load_images), true))
 }
 
 /// Reader pages kept in memory hold at most this much HTML together.
@@ -622,7 +600,8 @@ pub async fn restore_backup(state: AppStateRef<'_>) -> Result<RestoreResult> {
         .unwrap_or_else(|e| e.into_inner())
         .clone()
         .ok_or_else(|| Error::msg("Choose a backup to restore first"))?;
-    translate::stop();
+    // Plugin work that waits for the network must not store into the restored data.
+    plugins::stop(None);
     let state = state.inner().clone();
     tokio::task::spawn_blocking(move || -> Result<RestoreResult> {
         let mut conn = state.db();
@@ -692,6 +671,7 @@ pub fn get_settings(state: AppStateRef<'_>) -> Settings {
 pub fn save_settings(state: AppStateRef<'_>, settings: Settings) -> Result<Settings> {
     let settings = settings.validated()?;
     state.replace_settings(settings.clone())?;
+    plugins::stop(Some(&settings));
     Ok(settings)
 }
 
@@ -760,99 +740,6 @@ pub async fn audio_stream(state: AppStateRef<'_>, url: String) -> Result<video::
         )));
     }
     Ok(stream)
-}
-
-/// A stored brief with its body, for the brief tab.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BriefView {
-    #[serde(flatten)]
-    info: db::BriefInfo,
-    /// The article filter it was written from, to write it again.
-    query: serde_json::Value,
-    #[serde(flatten)]
-    body: brief::Body,
-}
-
-fn brief_view(state: &AppState, id: i64) -> Result<Option<BriefView>> {
-    let Some((info, query, body)) = db::get_brief(&state.db(), id)? else { return Ok(None) };
-    let query = serde_json::from_str(&query).unwrap_or(serde_json::Value::Null);
-    let body = serde_json::from_str(&body).map_err(|_| Error::msg("This brief could not be read"))?;
-    Ok(Some(BriefView { info, query, body }))
-}
-
-/// The models the configured local model server offers (Settings → AI briefs).
-#[tauri::command]
-pub async fn ai_models(state: AppStateRef<'_>) -> Result<Vec<String>> {
-    brief::models(&state.net(), &state.settings()).await
-}
-
-/// Writes a brief of the articles `query` shows, with the local model, and stores it.
-#[tauri::command]
-pub async fn make_brief(state: AppStateRef<'_>, query: ListQuery, title: String) -> Result<BriefView> {
-    let settings = state.settings();
-    let generation = state.generation();
-    let (sources, total) = db::brief_sources(&state.db(), &query, brief::MAX_ARTICLES)?;
-    let title: String = title.trim().chars().take(200).collect();
-    let title = if title.is_empty() { "Brief".to_string() } else { title };
-    let (body, model) = brief::write(&state.net(), &settings, &title, &sources, total).await?;
-    let query_json = serde_json::to_string(&query).map_err(|e| Error::msg(e.to_string()))?;
-    let body_json = serde_json::to_string(&body).map_err(|e| Error::msg(e.to_string()))?;
-    let id = db::insert_brief(&*state.db_since(generation)?, &title, &model, &query_json, &body_json)?;
-    brief_view(&state, id)?.ok_or_else(|| Error::msg("The brief was not stored"))
-}
-
-/// One part of a translation, as it is done: the title (`index` None) or a paragraph.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TranslationPart {
-    article_id: i64,
-    full: bool,
-    lang: translate::Lang,
-    index: Option<usize>,
-    total: usize,
-    text: String,
-}
-
-/// Translates an article with the local model (translate.rs) into `lang`, or the
-/// usual language from the settings: the full text when it is loaded and
-/// `full_text` is set, else the feed's text. A stored translation is returned at
-/// once unless `again`. Parts arrive as "translation-part" events while the model works.
-#[tauri::command]
-pub async fn translate_article(
-    app: AppHandle,
-    state: AppStateRef<'_>,
-    id: i64,
-    full_text: Option<bool>,
-    again: Option<bool>,
-    lang: Option<translate::Lang>,
-) -> Result<translate::Translation> {
-    let generation = state.generation();
-    let settings = state.settings();
-    let lang = lang.unwrap_or_else(|| translate_to(&settings));
-    let row = db::article(&state.db(), id)?;
-    let full = full_text.unwrap_or(false) && row.full_content.is_some();
-    let stored = if again.unwrap_or(false) { None } else { db::translation(&state.db(), id, full, lang.code())? };
-    if let Some(found) = stored.and_then(|json| serde_json::from_str(&json).ok()) {
-        return Ok(found);
-    }
-    let source = if full { row.full_content.as_deref() } else { row.content.as_deref() };
-    let paragraphs = sanitize::paragraphs(source.unwrap_or(""));
-    let total = paragraphs.len();
-    let send = |index: Option<usize>, text: &str| {
-        let part = TranslationPart { article_id: id, full, lang, index, total, text: text.to_string() };
-        let _ = app.emit("translation-part", part);
-    };
-    let translation = translate::translate(&state.net(), &settings, lang, &row.title, &paragraphs, send).await?;
-    let json = serde_json::to_string(&translation).map_err(|e| Error::msg(e.to_string()))?;
-    db::save_translation(&*state.db_since(generation)?, id, full, lang.code(), &json)?;
-    Ok(translation)
-}
-
-/// Stops the translation that runs now.
-#[tauri::command]
-pub fn stop_translation() {
-    translate::stop();
 }
 
 // ---------------------------------------------------------------------------
@@ -972,25 +859,6 @@ pub async fn apply_rule(state: AppStateRef<'_>, id: i64) -> Result<usize> {
     })
     .await
     .map_err(|e| Error::msg(e.to_string()))?
-}
-
-/// Past briefs, newest first.
-#[tauri::command]
-pub fn briefs(state: AppStateRef<'_>) -> Result<Vec<db::BriefInfo>> {
-    db::list_briefs(&state.db(), 50)
-}
-
-#[tauri::command]
-pub fn brief(state: AppStateRef<'_>, id: i64) -> Result<Option<BriefView>> {
-    brief_view(&state, id)
-}
-
-#[tauri::command]
-pub fn delete_brief(state: AppStateRef<'_>, id: i64) -> Result<()> {
-    let conn = state.db();
-    db::delete_brief(&conn, id)?;
-    db::checkpoint(&conn);
-    Ok(())
 }
 
 /// What the last check that ran yt-dlp saw, kept in the database.

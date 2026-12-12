@@ -2,7 +2,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backup;
-mod brief;
 mod commands;
 mod db;
 mod discover;
@@ -19,6 +18,7 @@ mod menu;
 mod net;
 mod opml;
 mod peertube;
+mod plugins;
 mod protocol;
 mod reader;
 mod rules;
@@ -27,7 +27,6 @@ mod scheduler;
 mod settings;
 mod state;
 mod telegram;
-mod translate;
 mod updates;
 mod video;
 #[cfg(test)]
@@ -183,10 +182,6 @@ fn main() {
             commands::play_video,
             commands::audio_stream,
             commands::check_components,
-            commands::ai_models,
-            commands::make_brief,
-            commands::translate_article,
-            commands::stop_translation,
             commands::feed_activity,
             commands::count_articles,
             commands::language_counts,
@@ -199,9 +194,6 @@ fn main() {
             commands::delete_rule,
             commands::count_rule_matches,
             commands::apply_rule,
-            commands::briefs,
-            commands::brief,
-            commands::delete_brief,
             commands::check_components_online,
             commands::peertube_video,
             commands::search_peertube,
@@ -211,6 +203,17 @@ fn main() {
             commands::choose_backup,
             commands::restore_backup,
             commands::export_starred,
+            plugins::plugins,
+            plugins::ai::commands::ai_config,
+            plugins::ai::commands::save_ai_config,
+            plugins::ai::commands::ai_models,
+            plugins::ai::commands::make_brief,
+            plugins::ai::commands::briefs,
+            plugins::ai::commands::brief,
+            plugins::ai::commands::delete_brief,
+            plugins::ai::commands::translation_info,
+            plugins::ai::commands::translate_article,
+            plugins::ai::commands::stop_translation,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tidings");

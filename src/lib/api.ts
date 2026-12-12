@@ -15,18 +15,15 @@ import type {
   ImportStats,
   LanguageCount,
   ListQuery,
+  PluginInfo,
   PeerTubeHit,
   PeerTubeVideo,
   AudioStream,
   BackupSummary,
   RestoreResult,
-  Brief,
-  Translation,
-  TranslateLang,
   Rule,
   FeedActivity,
   SavedSearch,
-  BriefInfo,
   ComponentCheck,
   ReaderPage,
   Scope,
@@ -37,7 +34,8 @@ import type {
 
 export const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
-async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+/** Calls a backend command. Plugins call their own commands with it. */
+export async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (inTauri) return invoke<T>(cmd, args);
   // A fake backend so the UI can be developed in a normal browser. Not part of release builds.
   if (import.meta.env.DEV) {
@@ -121,15 +119,7 @@ export const api = {
   playVideo: (url: string) => call<void>('play_video', { url }),
   peertubeVideo: (url: string) => call<PeerTubeVideo>('peertube_video', { url }),
   audioStream: (url: string) => call<AudioStream>('audio_stream', { url }),
-  aiModels: () => call<string[]>('ai_models'),
-  makeBrief: (query: ListQuery, title: string) => call<Brief>('make_brief', { query, title }),
-  briefs: () => call<BriefInfo[]>('briefs'),
-  brief: (id: number) => call<Brief | null>('brief', { id }),
-  deleteBrief: (id: number) => call<void>('delete_brief', { id }),
-  /** `lang` null: the usual language from the settings. */
-  translate: (id: number, fullText: boolean, again = false, lang: TranslateLang | null = null) =>
-    call<Translation>('translate_article', { id, fullText, again, lang }),
-  stopTranslation: () => call<void>('stop_translation'),
+  plugins: () => call<PluginInfo[]>('plugins'),
   feedActivity: () => call<FeedActivity[]>('feed_activity'),
   countArticles: (query: ListQuery) => call<number>('count_articles', { query }),
   languageCounts: (query: ListQuery) => call<LanguageCount[]>('language_counts', { query }),

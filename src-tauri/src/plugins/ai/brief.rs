@@ -24,7 +24,7 @@ use url::Url;
 use crate::db::BriefSource;
 use crate::error::{Error, Result};
 use crate::net::{self, Net};
-use crate::settings::Settings;
+use super::Config;
 
 /// At most this many of the newest articles go into one brief.
 pub const MAX_ARTICLES: u32 = 300;
@@ -88,7 +88,7 @@ pub(crate) enum Kind {
     OpenAi,
 }
 
-/// The model server and model to use, from the settings. Translations
+/// The model server and model to use, from the plugin's settings. Translations
 /// (`translate.rs`) use the same server, with their own model if one is set.
 pub(crate) struct Server {
     pub kind: Kind,
@@ -96,14 +96,14 @@ pub(crate) struct Server {
     pub model: String,
 }
 
-pub(crate) fn server(settings: &Settings) -> Result<Server> {
-    let kind = match settings.ai_provider.as_str() {
+pub(crate) fn server(config: &Config) -> Result<Server> {
+    let kind = match config.provider.as_str() {
         "ollama" => Kind::Ollama,
         "openai" => Kind::OpenAi,
-        _ => return Err(Error::msg("Local AI is off. Choose a local model in Settings → Local AI.")),
+        _ => return Err(Error::msg("Choose a model server in Settings → Plugins → Local AI.")),
     };
-    let base = settings.ai_server().ok_or_else(|| Error::msg("The model server address is not valid"))?;
-    Ok(Server { kind, base, model: settings.ai_model.clone() })
+    let base = config.server_url().ok_or_else(|| Error::msg("The model server address is not valid"))?;
+    Ok(Server { kind, base, model: config.model.clone() })
 }
 
 /// An endpoint below the server's address. OpenAI-style servers serve under /v1,
@@ -117,8 +117,8 @@ fn endpoint(server: &Server, path: &str) -> Result<Url> {
 }
 
 /// The models the server offers, for the choice in Settings.
-pub async fn models(net: &Net, settings: &Settings) -> Result<Vec<String>> {
-    let server = server(settings)?;
+pub async fn models(net: &Net, config: &Config) -> Result<Vec<String>> {
+    let server = server(config)?;
     let url = endpoint(&server, if server.kind == Kind::Ollama { "api/tags" } else { "models" })?;
     let request = net.local_model(Method::GET, &url)?.header(ACCEPT, "application/json").timeout(LIST_TIMEOUT);
     let json = send(request, &server).await?;
@@ -164,10 +164,10 @@ impl Drop for Busy {
 
 /// Writes a brief of `sources` (newest first), titled `title`. `total` is how many
 /// articles the filter shows in all. Returns the body and the model's name.
-pub async fn write(net: &Net, settings: &Settings, title: &str, sources: &[BriefSource], total: usize) -> Result<(Body, String)> {
-    let server = server(settings)?;
+pub async fn write(net: &Net, config: &Config, title: &str, sources: &[BriefSource], total: usize) -> Result<(Body, String)> {
+    let server = server(config)?;
     if server.model.is_empty() {
-        return Err(Error::msg("Choose a model for briefs in Settings → Local AI."));
+        return Err(Error::msg("Choose a model for briefs in Settings → Plugins → Local AI."));
     }
     if sources.is_empty() {
         return Err(Error::msg("There are no articles to brief here."));

@@ -130,7 +130,7 @@ pub fn detect(title: &str, excerpt: &str) -> &'static str {
         }
     }
     // A Chinese character or a Hangul block holds about as much as a short word, so
-    // it counts twice against letters (translate::is_chinese does the same).
+    // it counts twice against letters (plugins::ai::translate::is_chinese does the same).
     let weight = |s: Script| match s {
         Script::Han | Script::Kana | Script::Hangul => 2,
         _ => 1,

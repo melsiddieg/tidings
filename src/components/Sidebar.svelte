@@ -34,7 +34,7 @@
       { label: 'Restore backup…', icon: 'clock', action: () => store.chooseBackup() },
       { separator: true },
       { label: 'Feed health…', icon: 'alert', action: () => (store.dialog = { kind: 'feed-health' }) },
-      { label: 'Save this search…', icon: 'search', action: () => (store.dialog = { kind: 'save-search', id: null, title: store.briefTitle() }) },
+      { label: 'Save this search…', icon: 'search', action: () => (store.dialog = { kind: 'save-search', id: null, title: store.listTitle() }) },
       { separator: true },
       { label: 'Expand all folders', icon: 'expand', action: () => store.setExpanded(true) },
       { label: 'Collapse all folders', icon: 'collapse', action: () => store.setExpanded(false) },

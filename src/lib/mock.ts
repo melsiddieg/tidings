@@ -1,6 +1,7 @@
 // Fake backend for `npm run dev` in a normal browser (UI work only).
 // It is loaded only in development and never ships in release builds.
-import type { ArticleDetail, ArticleItem, Brief, Feed, Folder, ListQuery, Rule, SavedSearch, Scope, Settings, Translation, TranslationBlock } from './types';
+import type { ArticleDetail, ArticleItem, Feed, Folder, ListQuery, Rule, SavedSearch, Scope, Settings } from './types';
+import type { AiConfig, Brief, Translation, TranslationBlock } from '../plugins/ai/types';
 
 type Handler = (p: unknown) => void;
 const listeners = new Map<string, Set<Handler>>();
@@ -180,9 +181,24 @@ let settings: Settings = {
   loadImages: true, stripTracking: true, httpsOnly: false, proxy: '',
   userAgent: 'Mozilla/5.0 (compatible; Tidings/0.1; feed reader)', markReadDelay: 0, linkTarget: 'tab',
   theme: 'system', accent: 'ember', readerFont: 'serif', readerSize: 18, viewMode: 'widescreen', dockBadge: true,
-  concurrency: 6, videoPlayer: '', aiProvider: 'ollama', aiEndpoint: '', aiModel: 'qwen3:4b', translateModel: '',
-  translateTo: 'en',
+  concurrency: 6, videoPlayer: '', plugins: ['ai'],
 };
+
+/** plugins::ALL. The demo starts with Local AI on. */
+const PLUGINS = [
+  {
+    id: 'ai',
+    name: 'Local AI',
+    description: 'Briefs that summarize the articles the list shows, and translations of articles into English or Arabic, written by a language model on this computer or your local network.',
+    privacy: 'Sends the model server you choose the titles, feed names, dates and short excerpts of the articles in a brief, or the text of the article you translate. Only servers on this computer or your local network are allowed, never the internet.',
+  },
+];
+let aiConfig: AiConfig = { provider: 'ollama', endpoint: '', model: 'qwen3:4b', translateModel: '', translateTo: 'en' };
+
+/** plugins::require */
+function requirePlugin(id: string) {
+  if (!settings.plugins.includes(id)) throw `${PLUGINS.find((p) => p.id === id)?.name} is off. Turn it on in Settings → Plugins.`;
+}
 
 function counts() {
   for (const f of feeds) {
@@ -237,9 +253,6 @@ function detail(a: (typeof articles)[number], full = false, images = settings.lo
     showingFullText: full && !!a.full, hasFullText: !!a.full,
     enclosureUrl: a.hasEnclosure ? 'https://aphid.fireside.fm/d/1437767933/c91b88f1-e824-4815-bcb8-5227818d6010/280ea95c-b8fc-4dcd-8563-0b3342ac2a54.mp3' : null,
     enclosureType: a.hasEnclosure ? 'audio/mpeg' : null,
-    chinese: !!a.zh,
-    language: a.zh ? 'zh' : mockLanguage(a) === 'ar' ? 'ar' : '',
-    translationLayout: mockLayout(html),
   };
 }
 
@@ -277,7 +290,7 @@ async function mockTranslate(id: number, full: boolean, lang: 'en' | 'ar'): Prom
   if (!a) throw 'Article not found';
   const arabic = mockLanguage(a) === 'ar';
   if (lang === 'en' && !a.zh && !arabic) throw 'This article is already in English';
-  const model = settings.translateModel || settings.aiModel;
+  const model = aiConfig.translateModel || aiConfig.model;
   // An English article into Arabic: one sentence per paragraph of the article.
   const count = a.zh ? ZH_EN.length : mockLayout(a.html).filter((b) => b.kind === 'text').length;
   const paragraphs = a.zh
@@ -314,7 +327,7 @@ function mockBrief(q: ListQuery, title: string): Brief {
   });
   const ids = picked.map((a) => a.id);
   const brief: Brief = {
-    id: nextId++, createdAt: Math.floor(Date.now() / 1000), title, model: settings.aiModel || 'qwen3:4b', query: q,
+    id: nextId++, createdAt: Math.floor(Date.now() / 1000), title, model: aiConfig.model || 'qwen3:4b', query: q,
     sections: [
       { title: 'The main story', points: [
         { text: `${picked[0].title}. Several outlets covered it, with more detail expected later today.`, sources: ids.slice(0, 2) },
@@ -550,7 +563,9 @@ export async function invoke(cmd: string, args: Record<string, any> = {}): Promi
     case 'get_settings':
       return { ...settings };
     case 'save_settings':
-      settings = { ...args.settings };
+      settings = { ...args.settings, plugins: PLUGINS.map((p) => p.id).filter((id) => args.settings.plugins.includes(id)) };
+      // plugins::stop
+      if (!settings.plugins.includes('ai')) translationRun++;
       return { ...settings };
     case 'open_external':
       window.open(args.url, '_blank', 'noopener');
@@ -579,10 +594,21 @@ export async function invoke(cmd: string, args: Record<string, any> = {}): Promi
         },
       ];
     }
+    case 'plugins':
+      return PLUGINS.map((p) => ({ ...p, on: settings.plugins.includes(p.id) }));
+    case 'ai_config':
+      requirePlugin('ai');
+      return { ...aiConfig };
+    case 'save_ai_config':
+      requirePlugin('ai');
+      aiConfig = { ...args.config };
+      return { ...aiConfig };
     case 'ai_models':
+      requirePlugin('ai');
       await wait(300);
-      return settings.aiProvider === 'ollama' ? ['llama3.2:latest', 'qwen3:4b'] : ['qwen3-4b-instruct-2507'];
+      return aiConfig.provider === 'ollama' ? ['llama3.2:latest', 'qwen3:4b'] : ['qwen3-4b-instruct-2507'];
     case 'make_brief':
+      requirePlugin('ai');
       await wait(2500);
       return structuredClone(mockBrief(args.query, args.title));
     case 'feed_activity':
@@ -644,16 +670,27 @@ export async function invoke(cmd: string, args: Record<string, any> = {}): Promi
       rule.hits += hit.length;
       return hit.length;
     }
+    case 'translation_info': {
+      requirePlugin('ai');
+      const a = articles.find((x) => x.id === args.id);
+      if (!a) throw 'Article not found';
+      const d = detail(a, !!args.fullText, args.loadImages);
+      return { language: a.zh ? 'zh' : mockLanguage(a) === 'ar' ? 'ar' : '', layout: mockLayout(d.html) };
+    }
     case 'translate_article':
-      return mockTranslate(args.id, !!args.fullText, args.lang ?? settings.translateTo);
+      requirePlugin('ai');
+      return mockTranslate(args.id, !!args.fullText, args.lang ?? aiConfig.translateTo);
     case 'stop_translation':
       translationRun++;
       return null;
     case 'briefs':
+      requirePlugin('ai');
       return briefs.map(({ id, createdAt, title, model }) => ({ id, createdAt, title, model }));
     case 'brief':
+      requirePlugin('ai');
       return structuredClone(briefs.find((b) => b.id === args.id) ?? null);
     case 'delete_brief':
+      requirePlugin('ai');
       briefs.splice(briefs.findIndex((b) => b.id === args.id), 1);
       return null;
     case 'audio_stream':

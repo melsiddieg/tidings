@@ -979,6 +979,26 @@ pub fn delete_brief(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
+/// The `settings` key of a plugin's own settings. A restore keeps these rows: they
+/// belong to this computer (`backup::TABLES`).
+fn plugin_key(id: &str) -> String {
+    format!("plugin.{id}")
+}
+
+/// A plugin's own settings, as JSON (`plugins::config`).
+pub fn plugin_config(conn: &Connection, id: &str) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT value FROM settings WHERE key = ?1", [plugin_key(id)], |r| r.get(0)).optional()?)
+}
+
+pub fn save_plugin_config(conn: &Connection, id: &str, json: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![plugin_key(id), json],
+    )?;
+    Ok(())
+}
+
 pub fn list_article_ids(conn: &Connection, q: &ListQuery) -> Result<Vec<i64>> {
     let mut args = Vec::new();
     let clause = query_clause(q, &mut args);

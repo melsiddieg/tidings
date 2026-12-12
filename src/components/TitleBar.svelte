@@ -4,6 +4,7 @@
   import type { Tab } from '../lib/types';
   import { countLabel } from '../lib/util';
   import FeedIcon from './FeedIcon.svelte';
+  import { tabView } from '../plugins';
 
   function tabMenu(e: MouseEvent, tab: Tab) {
     const items = [];
@@ -52,9 +53,10 @@
         {:else if tab.kind === 'article'}
           <span class="tab-icon"><FeedIcon feed={tab.feedId != null ? store.feedById.get(tab.feedId) : undefined} size={14} /></span>
           <span class="tab-title">{tab.title}</span>
-        {:else if tab.kind === 'brief'}
+        {:else if tab.kind === 'plugin'}
+          {@const view = tabView(tab)}
           <span class="tab-icon accent">
-            {#if store.briefsRunning.includes(tab.id)}<span class="spinner tab-spinner"></span>{:else}<Icon name="sparkles" size={14} />{/if}
+            {#if view?.busy?.(tab)}<span class="spinner tab-spinner"></span>{:else}<Icon name={view?.icon ?? 'sparkles'} size={14} />{/if}
           </span>
           <span class="tab-title">{tab.title}</span>
         {:else}
