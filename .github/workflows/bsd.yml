@@ -7,7 +7,7 @@
 # the OpenBSD release they were built on, and FreeBSD ones need the same major version.
 #
 # Runs for release tags, by hand from the Actions tab, and on branch pushes that
-# change the BSD build itself. A run takes about 15 minutes.
+# change the BSD build itself. A run takes 15 to 30 minutes.
 name: BSD
 
 on:

@@ -6,15 +6,19 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::brief;
+use crate::backup;
 use crate::db::{self, ArticleItem, ArticleRow, Counts, FeedPatch, Item, ListQuery, Scope, Tree};
 use crate::discover::{self, Candidate};
 use crate::error::{Error, Result};
+use crate::export;
 use crate::feeds;
+use crate::files;
 use crate::net;
-use crate::opml::{self, ImportStats};
+use crate::opml::{self, ImportPreview, ImportStats, Layout};
 use crate::peertube;
+use crate::plugins;
 use crate::reader;
+use crate::rules::Rule;
 use crate::sanitize;
 use crate::settings::Settings;
 use crate::state::AppState;
@@ -95,7 +99,9 @@ pub fn list_articles(state: AppStateRef<'_>, query: ListQuery) -> Result<Vec<Art
     })
 }
 
-#[tauri::command]
+// Commands that show article HTML run on the async runtime, not on the main
+// thread: a long article must not stop the window while it is cleaned.
+#[tauri::command(async)]
 pub fn list_articles_full(
     state: AppStateRef<'_>,
     query: ListQuery,
@@ -109,16 +115,16 @@ pub fn list_articles_full(
         .collect()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_article(
     state: AppStateRef<'_>,
     id: i64,
     load_images: Option<bool>,
     full_text: Option<bool>,
 ) -> Result<ArticleDetail> {
-    let load = load_images.unwrap_or(state.settings().load_images);
+    let settings = state.settings();
     let row = db::article(&state.db(), id)?;
-    Ok(detail(row, load, full_text.unwrap_or(false)))
+    Ok(detail(row, load_images.unwrap_or(settings.load_images), full_text.unwrap_or(false)))
 }
 
 /// Downloads the linked web page and extracts the full article (reader mode).
@@ -129,6 +135,7 @@ pub async fn fetch_full_text(
     load_images: Option<bool>,
 ) -> Result<ArticleDetail> {
     let settings = state.settings();
+    let generation = state.generation();
     let row = db::article(&state.db(), id)?;
     if row.full_content.is_none() {
         let url = row.url.clone().ok_or_else(|| Error::msg("This article has no link"))?;
@@ -138,11 +145,14 @@ pub async fn fetch_full_text(
         let feed_url = url::Url::parse(&info.url).ok().filter(|_| info.local);
         let extracted =
             reader::extract_url(&state.net(), &url, feed_url.as_ref(), settings.strip_tracking).await?;
-        db::save_full_content(&state.db(), id, &extracted.html)?;
+        db::save_full_content(&*state.db_since(generation)?, id, &extracted.html)?;
     }
     let row = db::article(&state.db(), id)?;
     Ok(detail(row, load_images.unwrap_or(settings.load_images), true))
 }
+
+/// Reader pages kept in memory hold at most this much HTML together.
+const PAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -181,7 +191,12 @@ pub async fn read_url(
             // feed there: any feed could otherwise link to that host. Local pages
             // open in the browser.
             let page = Arc::new(reader::extract_url(&state.net(), &key, None, settings.strip_tracking).await?);
-            state.pages.lock().unwrap_or_else(|e| e.into_inner()).put(key, page.clone());
+            let mut pages = state.pages.lock().unwrap_or_else(|e| e.into_inner());
+            pages.put(key, page.clone());
+            // The cache holds up to 40 pages, and at most `PAGE_CACHE_BYTES` of HTML.
+            while pages.len() > 1 && pages.iter().map(|(_, p)| p.html.len()).sum::<usize>() > PAGE_CACHE_BYTES {
+                pages.pop_lru();
+            }
             page
         }
     };
@@ -216,8 +231,10 @@ pub fn mark_all_read(
     since: Option<i64>,
     until: Option<i64>,
     feed_type: Option<String>,
+    language: Option<String>,
 ) -> Result<usize> {
-    db::mark_scope_read(&state.db(), &scope, &db::DateRange { since, until }, feed_type.as_deref())
+    let range = db::DateRange { since, until };
+    db::mark_scope_read(&state.db(), &scope, &range, feed_type.as_deref(), language.as_deref())
 }
 
 #[tauri::command]
@@ -307,6 +324,12 @@ pub fn move_feed(
     before: Option<Item>,
 ) -> Result<()> {
     db::move_feed(&state.db(), id, folder_id, before)
+}
+
+/// Sets the type of feeds by hand (`feed_type` None: back to the detected type).
+#[tauri::command]
+pub fn set_feed_type(state: AppStateRef<'_>, ids: Vec<i64>, feed_type: Option<String>) -> Result<usize> {
+    db::set_feed_type(&state.db(), &ids, feed_type.as_deref())
 }
 
 /// Adds a feed or folder to Favorites, or removes it.
@@ -405,8 +428,10 @@ pub fn refresh_feeds(
 // OPML
 // ---------------------------------------------------------------------------
 
+/// Reads an OPML file the user picks and compares it with the subscriptions. The
+/// feeds are kept for `import_opml`, which adds them.
 #[tauri::command]
-pub async fn import_opml(app: AppHandle, state: AppStateRef<'_>) -> Result<Option<ImportStats>> {
+pub async fn preview_opml(app: AppHandle, state: AppStateRef<'_>) -> Result<Option<ImportPreview>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let mut dialog = app
         .dialog()
@@ -426,12 +451,36 @@ pub async fn import_opml(app: AppHandle, state: AppStateRef<'_>) -> Result<Optio
     }
     let bytes = std::fs::read(&path)?;
     // Parsing is CPU work on a file from anywhere: keep it off the async threads.
-    let outlines = tokio::task::spawn_blocking(move || opml::parse(&String::from_utf8_lossy(&bytes)))
-        .await
-        .map_err(|e| Error::msg(e.to_string()))??;
-    let stats = opml::import(&state.db(), &outlines)?;
+    let pending = tokio::task::spawn_blocking(move || -> Result<opml::Pending> {
+        Ok(opml::feeds_in(&opml::parse(&String::from_utf8_lossy(&bytes))?))
+    })
+    .await
+    .map_err(|e| Error::msg(e.to_string()))??;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let preview = opml::preview(&state.db(), &pending, &name)?;
+    *state.opml_import.lock().unwrap_or_else(|e| e.into_inner()) = Some(pending);
+    Ok(Some(preview))
+}
+
+/// Adds the new feeds of the file `preview_opml` read. `layout` says whether
+/// subscribed feeds move to the file's folders.
+#[tauri::command]
+pub fn import_opml(app: AppHandle, state: AppStateRef<'_>, layout: Layout) -> Result<ImportStats> {
+    let pending = state
+        .opml_import
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .ok_or_else(|| Error::msg("Choose the OPML file again"))?;
+    let stats = opml::apply(&state.db(), &pending, layout)?;
     spawn_refresh(&app, state.inner(), stats.new_feed_ids.clone());
-    Ok(Some(stats))
+    Ok(stats)
+}
+
+/// Forgets the file `preview_opml` read, when the user cancels.
+#[tauri::command]
+pub fn cancel_opml_import(state: AppStateRef<'_>) {
+    *state.opml_import.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 #[tauri::command]
@@ -452,30 +501,161 @@ pub async fn export_opml(app: AppHandle, state: AppStateRef<'_>) -> Result<Optio
     });
     let Some(path) = rx.await.ok().flatten() else { return Ok(None) };
     let path = path.into_path().map_err(|e| Error::msg(e.to_string()))?;
-    write_private(&path, xml.as_bytes())?;
+    files::write_private(&path, xml.as_bytes())?;
     Ok(Some(path.display().to_string()))
 }
 
-/// Writes a file only this user can read. The export lists every feed address, and
-/// an address can hold a password.
-pub(crate) fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+// ---------------------------------------------------------------------------
+// Backup and restore (backup.rs), starred articles (export.rs)
+// ---------------------------------------------------------------------------
+
+fn today() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+/// Copies the whole database to a file the user picks.
+#[tauri::command]
+pub async fn backup(app: AppHandle, state: AppStateRef<'_>) -> Result<Option<String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("Back up Tidings")
+        .set_file_name(format!("tidings-backup-{}.tidings", today()))
+        .add_filter("Tidings backup", &["tidings"]);
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&window);
     }
-    let mut file = options.open(path)?;
-    // An existing file keeps its old mode: tighten it too.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    dialog.save_file(move |path| {
+        let _ = tx.send(path);
+    });
+    let Some(path) = rx.await.ok().flatten() else { return Ok(None) };
+    let path = path.into_path().map_err(|e| Error::msg(e.to_string()))?;
+    let source = state.db_path();
+    let target = path.clone();
+    // A second, read-only connection: the app keeps working while the copy is made.
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let conn = rusqlite::Connection::open_with_flags(
+            &source,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        backup::copy_to(&conn, &target)
+    })
+    .await
+    .map_err(|e| Error::msg(e.to_string()))??;
+    Ok(Some(path.display().to_string()))
+}
+
+/// Lets the user pick a backup, checks it and says what restoring it would do.
+/// `restore_backup` then restores that file.
+#[tauri::command]
+pub async fn choose_backup(app: AppHandle, state: AppStateRef<'_>) -> Result<Option<backup::Summary>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("Restore a backup")
+        .add_filter("Tidings backup", &["tidings", "db"]);
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&window);
     }
-    file.write_all(bytes)?;
-    Ok(())
+    dialog.pick_file(move |path| {
+        let _ = tx.send(path);
+    });
+    let Some(path) = rx.await.ok().flatten() else { return Ok(None) };
+    let path = path.into_path().map_err(|e| Error::msg(e.to_string()))?;
+    let same = |a: &std::path::Path, b: &std::path::Path| match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    if same(&path, &state.db_path()) {
+        return Err(Error::msg("This is the database Tidings uses now. Choose a backup."));
+    }
+    let current = state.settings();
+    let file = path.clone();
+    let summary = tokio::task::spawn_blocking(move || backup::inspect(&file, &current))
+        .await
+        .map_err(|e| Error::msg(e.to_string()))??;
+    *state.restore_file.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    Ok(Some(summary))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreResult {
+    /// Where the data from before the restore is kept.
+    pub previous: String,
+    /// Set when Tidings is offline now because the restored proxy cannot be used.
+    pub offline: Option<String>,
+}
+
+/// Replaces everything with the backup `choose_backup` checked.
+#[tauri::command]
+pub async fn restore_backup(state: AppStateRef<'_>) -> Result<RestoreResult> {
+    // Kept until the restore succeeds, so the dialog can try again after a refusal.
+    let path = state
+        .restore_file
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or_else(|| Error::msg("Choose a backup to restore first"))?;
+    // Plugin work that waits for the network must not store into the restored data.
+    plugins::stop(None);
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || -> Result<RestoreResult> {
+        let mut conn = state.db();
+        // A refresh stores articles by feed id, which the restore gives to other feeds.
+        if state.refreshing() {
+            return Err(Error::msg("Feeds are being refreshed. Restore the backup when that is done."));
+        }
+        let previous = state.data_dir.join(backup::PREVIOUS_FILE);
+        let loaded = backup::restore(&mut conn, &path, &previous, &state.settings())?;
+        let offline = loaded.offline.clone();
+        state.restored(&conn, loaded)?;
+        *state.restore_file.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(RestoreResult { previous: previous.display().to_string(), offline })
+    })
+    .await
+    .map_err(|e| Error::msg(e.to_string()))?
+}
+
+/// Saves every starred article in one file: "html" or "markdown".
+#[tauri::command]
+pub async fn export_starred(app: AppHandle, state: AppStateRef<'_>, format: String, images: bool) -> Result<Option<String>> {
+    let markdown = match format.as_str() {
+        "html" => false,
+        "markdown" => true,
+        _ => return Err(Error::msg("Choose HTML or Markdown")),
+    };
+    if db::tree(&state.db())?.starred == 0 {
+        return Err(Error::msg("There are no starred articles to export"));
+    }
+    let (extension, label) = if markdown { ("md", "Markdown") } else { ("html", "HTML") };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("Export starred articles")
+        .set_file_name(format!("tidings-starred-{}.{extension}", today()))
+        .add_filter(label, &[extension]);
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&window);
+    }
+    dialog.save_file(move |path| {
+        let _ = tx.send(path);
+    });
+    let Some(path) = rx.await.ok().flatten() else { return Ok(None) };
+    let path = path.into_path().map_err(|e| Error::msg(e.to_string()))?;
+    let articles = db::starred_articles(&state.db())?;
+    // Cleaning the HTML of many articles is CPU work: keep it off the async threads.
+    let text = tokio::task::spawn_blocking(move || {
+        if markdown { export::markdown(&articles, images) } else { export::html(&articles, images) }
+    })
+    .await
+    .map_err(|e| Error::msg(e.to_string()))?;
+    files::write_private(&path, text.as_bytes())?;
+    Ok(Some(path.display().to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -491,6 +671,7 @@ pub fn get_settings(state: AppStateRef<'_>) -> Settings {
 pub fn save_settings(state: AppStateRef<'_>, settings: Settings) -> Result<Settings> {
     let settings = settings.validated()?;
     state.replace_settings(settings.clone())?;
+    plugins::stop(Some(&settings));
     Ok(settings)
 }
 
@@ -561,62 +742,123 @@ pub async fn audio_stream(state: AppStateRef<'_>, url: String) -> Result<video::
     Ok(stream)
 }
 
-/// A stored brief with its body, for the brief tab.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BriefView {
-    #[serde(flatten)]
-    info: db::BriefInfo,
-    /// The article filter it was written from, to write it again.
-    query: serde_json::Value,
-    #[serde(flatten)]
-    body: brief::Body,
-}
+// ---------------------------------------------------------------------------
+// Feed health and saved searches
+// ---------------------------------------------------------------------------
 
-fn brief_view(state: &AppState, id: i64) -> Result<Option<BriefView>> {
-    let Some((info, query, body)) = db::get_brief(&state.db(), id)? else { return Ok(None) };
-    let query = serde_json::from_str(&query).unwrap_or(serde_json::Value::Null);
-    let body = serde_json::from_str(&body).map_err(|_| Error::msg("This brief could not be read"))?;
-    Ok(Some(BriefView { info, query, body }))
-}
-
-/// The models the configured local model server offers (Settings → AI briefs).
+/// The newest article and the article count of each feed (Feed health).
 #[tauri::command]
-pub async fn ai_models(state: AppStateRef<'_>) -> Result<Vec<String>> {
-    brief::models(&state.net(), &state.settings()).await
+pub fn feed_activity(state: AppStateRef<'_>) -> Result<Vec<db::FeedActivity>> {
+    db::feed_activity(&state.db())
 }
 
-/// Writes a brief of the articles `query` shows, with the local model, and stores it.
+/// How many articles a list query matches: the unread counts of saved searches.
 #[tauri::command]
-pub async fn make_brief(state: AppStateRef<'_>, query: ListQuery, title: String) -> Result<BriefView> {
-    let settings = state.settings();
-    let (sources, total) = db::brief_sources(&state.db(), &query, brief::MAX_ARTICLES)?;
-    let title: String = title.trim().chars().take(200).collect();
-    let title = if title.is_empty() { "Brief".to_string() } else { title };
-    let (body, model) = brief::write(&state.net(), &settings, &title, &sources, total).await?;
-    let query_json = serde_json::to_string(&query).map_err(|e| Error::msg(e.to_string()))?;
-    let body_json = serde_json::to_string(&body).map_err(|e| Error::msg(e.to_string()))?;
-    let id = db::insert_brief(&state.db(), &title, &model, &query_json, &body_json)?;
-    brief_view(&state, id)?.ok_or_else(|| Error::msg("The brief was not stored"))
+pub fn count_articles(state: AppStateRef<'_>, query: ListQuery) -> Result<i64> {
+    db::count_articles(&state.db(), &query)
 }
 
-/// Past briefs, newest first.
+/// The languages of the articles in the list's scope and feed type, with counts.
 #[tauri::command]
-pub fn briefs(state: AppStateRef<'_>) -> Result<Vec<db::BriefInfo>> {
-    db::list_briefs(&state.db(), 50)
+pub fn language_counts(state: AppStateRef<'_>, query: ListQuery) -> Result<Vec<db::LanguageCount>> {
+    db::language_counts(&state.db(), &query.scope, query.feed_type.as_deref())
 }
 
 #[tauri::command]
-pub fn brief(state: AppStateRef<'_>, id: i64) -> Result<Option<BriefView>> {
-    brief_view(&state, id)
+pub fn list_searches(state: AppStateRef<'_>) -> Result<Vec<db::SavedSearch>> {
+    db::searches(&state.db())
+}
+
+/// Saves the list state `state` (JSON from the UI) under `title`.
+#[tauri::command]
+pub fn save_search(state: AppStateRef<'_>, title: String, search: String) -> Result<db::SavedSearch> {
+    let title = db::search_title(&title)?;
+    if !db::search_state_is_valid(&search) {
+        return Err(Error::msg("This search cannot be saved"));
+    }
+    let id = db::insert_search(&state.db(), &title, &search)?;
+    Ok(db::SavedSearch { id, title, state: search })
 }
 
 #[tauri::command]
-pub fn delete_brief(state: AppStateRef<'_>, id: i64) -> Result<()> {
+pub fn rename_search(state: AppStateRef<'_>, id: i64, title: String) -> Result<()> {
+    db::rename_search(&state.db(), id, &db::search_title(&title)?)
+}
+
+#[tauri::command]
+pub fn delete_search(state: AppStateRef<'_>, id: i64) -> Result<()> {
+    db::delete_search(&state.db(), id)
+}
+
+// ---------------------------------------------------------------------------
+// Filter rules (rules.rs)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub fn list_rules(state: AppStateRef<'_>) -> Result<Vec<Rule>> {
+    db::rules(&state.db())
+}
+
+/// Stores a new rule (id 0) or changes one, and returns it as stored.
+#[tauri::command]
+pub fn save_rule(state: AppStateRef<'_>, rule: Rule) -> Result<Rule> {
+    let rule = rule.validated()?;
     let conn = state.db();
-    db::delete_brief(&conn, id)?;
-    db::checkpoint(&conn);
-    Ok(())
+    let id = db::save_rule(&conn, &rule)?;
+    db::rule(&conn, id)
+}
+
+#[tauri::command]
+pub fn delete_rule(state: AppStateRef<'_>, id: i64) -> Result<()> {
+    db::delete_rule(&state.db(), id)
+}
+
+/// Articles are looked at this many at a time, so the database is free between
+/// batches for the rest of the app.
+const RULE_BATCH: usize = 500;
+
+/// The stored articles a rule (saved or not) would change now.
+fn rule_matches(state: &AppState, rule: &Rule) -> Result<Vec<i64>> {
+    let feeds = db::rule_feeds(&state.db(), rule)?;
+    let (mut all, mut after) = (Vec::new(), 0);
+    loop {
+        let (matched, last) = db::rule_batch(&state.db(), rule, &feeds, after, RULE_BATCH)?;
+        all.extend(matched);
+        match last {
+            Some(id) => after = id,
+            None => return Ok(all),
+        }
+    }
+}
+
+/// How many stored articles a rule (saved or not) would change now.
+#[tauri::command]
+pub async fn count_rule_matches(state: AppStateRef<'_>, rule: Rule) -> Result<usize> {
+    let rule = rule.validated()?;
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || rule_matches(&state, &rule).map(|ids| ids.len()))
+        .await
+        .map_err(|e| Error::msg(e.to_string()))?
+}
+
+/// Does what a saved rule says to the stored articles it matches. Returns how many.
+#[tauri::command]
+pub async fn apply_rule(state: AppStateRef<'_>, id: i64) -> Result<usize> {
+    let state = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        let rule = db::rule(&state.db(), id)?;
+        let ids = rule_matches(&state, &rule)?;
+        let conn = state.db();
+        for chunk in ids.chunks(RULE_BATCH) {
+            db::apply_rule_to(&conn, &rule, chunk)?;
+        }
+        if rule.action == "delete" {
+            db::checkpoint(&conn);
+        }
+        Ok(ids.len())
+    })
+    .await
+    .map_err(|e| Error::msg(e.to_string()))?
 }
 
 /// What the last check that ran yt-dlp saw, kept in the database.
@@ -694,6 +936,6 @@ pub fn app_info(state: AppStateRef<'_>) -> AppInfo {
         data_dir: state.data_dir.display().to_string(),
         platform: std::env::consts::OS,
         media_base: state.media_base.get().cloned(),
-        startup_warning: state.startup_warning.clone(),
+        startup_warning: state.startup_warning.lock().unwrap_or_else(|e| e.into_inner()).clone(),
     }
 }

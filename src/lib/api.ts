@@ -10,13 +10,20 @@ import type {
   FeedPatch,
   FeedType,
   ItemRef,
+  ImportLayout,
+  ImportPreview,
   ImportStats,
+  LanguageCount,
   ListQuery,
+  PluginInfo,
   PeerTubeHit,
   PeerTubeVideo,
   AudioStream,
-  Brief,
-  BriefInfo,
+  BackupSummary,
+  RestoreResult,
+  Rule,
+  FeedActivity,
+  SavedSearch,
   ComponentCheck,
   ReaderPage,
   Scope,
@@ -27,7 +34,8 @@ import type {
 
 export const inTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
-async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+/** Calls a backend command. Plugins call their own commands with it. */
+export async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (inTauri) return invoke<T>(cmd, args);
   // A fake backend so the UI can be developed in a normal browser. Not part of release builds.
   if (import.meta.env.DEV) {
@@ -60,14 +68,21 @@ export const api = {
     call<ReaderPage>('read_url', { url, loadImages, reload }),
   setRead: (ids: number[], read: boolean) => call<void>('set_read', { ids, read }),
   setStarred: (id: number, starred: boolean) => call<void>('set_starred', { id, starred }),
-  markAllRead: (scope: Scope, since: number | null = null, until: number | null = null, feedType: FeedType | null = null) =>
-    call<number>('mark_all_read', { scope, since, until, feedType }),
+  markAllRead: (
+    scope: Scope,
+    since: number | null = null,
+    until: number | null = null,
+    feedType: FeedType | null = null,
+    language: string | null = null,
+  ) => call<number>('mark_all_read', { scope, since, until, feedType, language }),
   deleteArticles: (ids: number[]) => call<void>('delete_articles', { ids }),
   /** `allowLocal`: the user agreed to connect to this address on the local network. */
   discover: (url: string, allowLocal = false) => call<Candidate[]>('discover_feeds', { url, allowLocal }),
   addFeed: (url: string, folderId: number | null, title?: string, allowLocal = false) =>
     call<number>('add_feed', { url, folderId, title, allowLocal }),
   updateFeed: (id: number, patch: FeedPatch) => call<void>('update_feed', { id, patch }),
+  /** `feedType` null: back to the detected type. */
+  setFeedType: (ids: number[], feedType: FeedType | null) => call<number>('set_feed_type', { ids, feedType }),
   deleteFeed: (id: number) => call<void>('delete_feed', { id }),
   moveFeed: (id: number, folderId: number | null, before: ItemRef | null) =>
     call<void>('move_feed', { id, folderId, before }),
@@ -86,8 +101,17 @@ export const api = {
   deleteAllSubscriptions: () => call<void>('delete_all_subscriptions'),
   refresh: (opts: { feedIds?: number[]; folderId?: number } = {}) =>
     call<number>('refresh_feeds', { feedIds: opts.feedIds ?? null, folderId: opts.folderId ?? null }),
-  importOpml: () => call<ImportStats | null>('import_opml'),
+  /** Opens a file dialog; what importing the chosen file would do. `importOpml` then imports it. */
+  previewOpml: () => call<ImportPreview | null>('preview_opml'),
+  importOpml: (layout: ImportLayout) => call<ImportStats>('import_opml', { layout }),
+  cancelOpmlImport: () => call<void>('cancel_opml_import'),
   exportOpml: () => call<string | null>('export_opml'),
+  backup: () => call<string | null>('backup'),
+  /** Opens a file dialog; the summary of the chosen backup, which `restoreBackup` then restores. */
+  chooseBackup: () => call<BackupSummary | null>('choose_backup'),
+  restoreBackup: () => call<RestoreResult>('restore_backup'),
+  exportStarred: (format: 'html' | 'markdown', images: boolean) =>
+    call<string | null>('export_starred', { format, images }),
   settings: () => call<Settings>('get_settings'),
   saveSettings: (settings: Settings) => call<Settings>('save_settings', { settings }),
   openExternal: (url: string) => call<void>('open_external', { url }),
@@ -95,11 +119,19 @@ export const api = {
   playVideo: (url: string) => call<void>('play_video', { url }),
   peertubeVideo: (url: string) => call<PeerTubeVideo>('peertube_video', { url }),
   audioStream: (url: string) => call<AudioStream>('audio_stream', { url }),
-  aiModels: () => call<string[]>('ai_models'),
-  makeBrief: (query: ListQuery, title: string) => call<Brief>('make_brief', { query, title }),
-  briefs: () => call<BriefInfo[]>('briefs'),
-  brief: (id: number) => call<Brief | null>('brief', { id }),
-  deleteBrief: (id: number) => call<void>('delete_brief', { id }),
+  plugins: () => call<PluginInfo[]>('plugins'),
+  feedActivity: () => call<FeedActivity[]>('feed_activity'),
+  countArticles: (query: ListQuery) => call<number>('count_articles', { query }),
+  languageCounts: (query: ListQuery) => call<LanguageCount[]>('language_counts', { query }),
+  searches: () => call<SavedSearch[]>('list_searches'),
+  saveSearch: (title: string, search: string) => call<SavedSearch>('save_search', { title, search }),
+  renameSearch: (id: number, title: string) => call<void>('rename_search', { id, title }),
+  deleteSearch: (id: number) => call<void>('delete_search', { id }),
+  rules: () => call<Rule[]>('list_rules'),
+  saveRule: (rule: Rule) => call<Rule>('save_rule', { rule }),
+  deleteRule: (id: number) => call<void>('delete_rule', { id }),
+  countRuleMatches: (rule: Rule) => call<number>('count_rule_matches', { rule }),
+  applyRule: (id: number) => call<number>('apply_rule', { id }),
   /** `run`: may start `yt-dlp --version`. Not at startup. */
   checkComponents: (run: boolean) => call<ComponentCheck[]>('check_components', { run }),
   checkComponentsOnline: () => call<ComponentCheck[]>('check_components_online'),

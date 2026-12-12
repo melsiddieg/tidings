@@ -38,13 +38,9 @@ pub struct Settings {
     pub concurrency: u32,
     /// External video player: empty finds mpv or IINA, else a program name or path.
     pub video_player: String,
-    /// AI briefs (brief.rs): "" (off), "ollama", or "openai" for a server with an
-    /// OpenAI-style API (LM Studio, llama.cpp). Only on this computer or the local network.
-    pub ai_provider: String,
-    /// The model server's address. Empty uses the provider's usual local address.
-    pub ai_endpoint: String,
-    /// The model's name on that server.
-    pub ai_model: String,
+    /// The built-in plugins that are on, by id (`plugins::ALL`). Each is off until
+    /// the user turns it on. Plugins keep their own settings apart from these.
+    pub plugins: Vec<String>,
 }
 
 impl Default for Settings {
@@ -70,9 +66,7 @@ impl Default for Settings {
             dock_badge: true,
             concurrency: 6,
             video_player: String::new(),
-            ai_provider: String::new(),
-            ai_endpoint: String::new(),
-            ai_model: String::new(),
+            plugins: Vec::new(),
         }
     }
 }
@@ -122,20 +116,7 @@ impl Settings {
             return Err(Error::msg("The video player path contains invalid characters"));
         }
 
-        self.ai_provider = self.ai_provider.trim().to_string();
-        if !matches!(self.ai_provider.as_str(), "" | "ollama" | "openai") {
-            self.ai_provider = String::new();
-        }
-        self.ai_model = self.ai_model.trim().to_string();
-        if self.ai_model.chars().any(|c| c.is_control()) || self.ai_model.len() > 300 {
-            return Err(Error::msg("The model name contains invalid characters"));
-        }
-        self.ai_endpoint = self.ai_endpoint.trim().trim_end_matches('/').to_string();
-        if !self.ai_endpoint.is_empty() {
-            let url = url::Url::parse(&self.ai_endpoint)
-                .map_err(|_| Error::msg("The model server address is not a valid URL"))?;
-            crate::net::check_local_model(&url, !self.proxy.is_empty())?;
-        }
+        self.plugins = crate::plugins::known(&self.plugins);
 
         self.user_agent = self.user_agent.trim().to_string();
         if self.user_agent.is_empty() {
@@ -145,20 +126,6 @@ impl Settings {
             return Err(Error::msg("The user agent contains invalid characters"));
         }
         Ok(self)
-    }
-}
-
-impl Settings {
-    /// The model server for briefs, or None when briefs are off.
-    pub fn ai_server(&self) -> Option<url::Url> {
-        let default = match self.ai_provider.as_str() {
-            "ollama" => "http://127.0.0.1:11434",
-            // LM Studio's usual port; llama.cpp's llama-server uses 8080.
-            "openai" => "http://127.0.0.1:1234",
-            _ => return None,
-        };
-        let address = if self.ai_endpoint.is_empty() { default } else { &self.ai_endpoint };
-        url::Url::parse(address).ok()
     }
 }
 
@@ -185,11 +152,43 @@ pub fn load(conn: &Connection) -> Loaded {
         // A new installation.
         Ok(None) => Loaded { settings: Settings::default(), offline: None },
         Ok(Some(json)) => match serde_json::from_str::<Settings>(&json) {
-            Ok(settings) => settings.repaired(),
+            Ok(mut settings) => {
+                // Saved before plugins existed (0.16 and older): the AI settings move
+                // to the plugin, which stays on if it was in use.
+                let saved = serde_json::from_str::<serde_json::Value>(&json).unwrap_or_default();
+                if saved.get("plugins").is_none() {
+                    settings.plugins = crate::plugins::upgrade(conn, &saved);
+                }
+                settings.repaired()
+            }
             Err(_) => unreadable(),
         },
         Err(_) => unreadable(),
     }
+}
+
+/// The settings of a backup being restored (backup.rs): `json` is its saved
+/// settings, None when it has none. If they cannot be read, the current ones stay.
+///
+/// Restoring never weakens what protects this computer now. A proxy in use stays,
+/// and "HTTPS only" and removing trackers stay on: the backup may come from a time
+/// or a computer without them, and restoring it must not start direct connections
+/// (Tor). The video player stays too: it names a program on this computer, and a
+/// backup file must not choose which program Tidings starts. So do the plugins that
+/// are on: a backup never turns one on (their own settings stay as well).
+pub fn restored(json: Option<&str>, current: &Settings) -> Loaded {
+    let Some(saved) = json.and_then(|json| serde_json::from_str::<Settings>(json).ok()) else {
+        return Loaded { settings: current.clone(), offline: None };
+    };
+    let merged = Settings {
+        proxy: if current.proxy.is_empty() { saved.proxy.clone() } else { current.proxy.clone() },
+        https_only: saved.https_only || current.https_only,
+        strip_tracking: saved.strip_tracking || current.strip_tracking,
+        video_player: current.video_player.clone(),
+        plugins: current.plugins.clone(),
+        ..saved
+    };
+    merged.repaired()
 }
 
 impl Settings {
@@ -202,9 +201,6 @@ impl Settings {
         }
         let defaults = Settings::default();
         let rest = Settings {
-            ai_provider: defaults.ai_provider,
-            ai_endpoint: defaults.ai_endpoint,
-            ai_model: defaults.ai_model,
             video_player: defaults.video_player,
             user_agent: defaults.user_agent,
             ..self

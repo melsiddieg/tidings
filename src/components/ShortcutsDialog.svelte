@@ -1,6 +1,7 @@
 <script lang="ts">
   import Modal from './Modal.svelte';
   import { store } from '../lib/store.svelte';
+  import { pluginsOn } from '../plugins';
 
   const mod = $derived(store.info?.platform === 'macos' ? '⌘' : 'Ctrl');
 
@@ -19,6 +20,8 @@
         [['L'], 'Listen to a video (sound only)'],
         [['F'], 'Load full article'],
         [['I'], 'Show or hide images'],
+        // Keys of the plugins that are on.
+        ...pluginsOn().flatMap((p) => (p.keys ?? []).map((k) => [[k.key.toUpperCase()], k.label])),
       ],
     },
     {

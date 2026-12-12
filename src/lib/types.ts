@@ -55,6 +55,20 @@ export interface Feed {
   detectedType: FeedType;
   /** The user allowed Tidings to fetch this feed from the local network. */
   local: boolean;
+  /** Unix time it was added. */
+  createdAt: number;
+  /** Publication date of its newest article (Unix seconds), null when it has none. */
+  newest: number | null;
+}
+
+/** How the sidebar orders subscriptions. `manual` is the order made by dragging. */
+export type TreeSortKey = 'manual' | 'name' | 'added' | 'unread' | 'latest';
+
+export interface TreeSort {
+  key: TreeSortKey;
+  descending: boolean;
+  /** Sort feeds as well as folders. When false, feeds keep their manual order. */
+  feeds: boolean;
 }
 
 export interface Tree {
@@ -101,6 +115,75 @@ export interface ArticleDetail {
   enclosureType: string | null;
 }
 
+/** A feed's newest article and article count, for Feed health. */
+/** What a backup holds, shown before it is restored (backup.rs). */
+export interface BackupSummary {
+  fileName: string;
+  /** When it was made (Unix seconds) and by which version; null for a copy of the database file. */
+  createdAt: number | null;
+  version: string | null;
+  folders: number;
+  feeds: number;
+  articles: number;
+  unread: number;
+  starred: number;
+  rules: number;
+  searches: number;
+  /** Host and port of the feeds allowed on the local network. They keep that permission. */
+  localFeeds: string[];
+  /** The proxy now and after the restore, without passwords. */
+  proxyNow: string;
+  proxyAfter: string;
+  /** Set when the restored settings cannot be used: Tidings goes offline. */
+  offline: string | null;
+}
+
+export interface RestoreResult {
+  /** Where the data from before the restore is kept. */
+  previous: string;
+  offline: string | null;
+}
+
+export interface FeedActivity {
+  feedId: number;
+  newest: number | null;
+  articles: number;
+}
+
+/** The list state a saved search restores. */
+export interface SearchState {
+  scope: Scope;
+  filter: Filter;
+  query: string;
+  dateRange: DateRange;
+  typeFilter: FeedType | null;
+  /** A language code (language.rs); missing in searches saved before 0.16. */
+  language?: string | null;
+}
+
+/** A saved search in the sidebar; `state` is a SearchState as JSON. */
+export interface SavedSearch {
+  id: number;
+  title: string;
+  state: string;
+}
+
+/** A filter rule (rules.rs): when `field` contains one of `words`, do `action`. */
+export interface Rule {
+  /** 0 for a rule that is not saved yet. */
+  id: number;
+  enabled: boolean;
+  /** The feed or folder the rule is for; neither: all feeds. */
+  feedId: number | null;
+  folderId: number | null;
+  field: 'title' | 'text' | 'author' | 'link';
+  /** Phrases separated by commas. */
+  words: string;
+  action: 'read' | 'star' | 'delete';
+  /** Articles the rule matched so far. */
+  hits: number;
+}
+
 export interface ReaderPage {
   url: string;
   title: string;
@@ -122,10 +205,33 @@ export interface Candidate {
 }
 
 export interface ImportStats {
+  /** New feeds added and new folders made. */
   feeds: number;
   folders: number;
+  /** Subscribed feeds moved to the file's folders. */
+  moved: number;
+  /** Already subscribed, listed twice, or without a usable address. */
   skipped: number;
 }
+
+/** What an OPML import would do (opml::preview). */
+export interface ImportPreview {
+  fileName: string;
+  inFile: number;
+  newFeeds: number;
+  subscribed: number;
+  repeated: number;
+  invalid: number;
+  newTitles: string[];
+  /** Subscribed feeds the file puts in another folder: how many, and the first few. */
+  moveCount: number;
+  moves: { title: string; from: string; to: string }[];
+  newFoldersKeep: number;
+  newFoldersFile: number;
+}
+
+/** Keep the folders of subscribed feeds, or move them to the file's folders. */
+export type ImportLayout = 'keep' | 'file';
 
 export interface AppInfo {
   version: string;
@@ -159,10 +265,8 @@ export interface Settings {
   concurrency: number;
   /** External video player: empty = find mpv or IINA, else a program name or path. */
   videoPlayer: string;
-  /** AI briefs: '' (off), 'ollama' or 'openai' (LM Studio, llama.cpp). Local servers only. */
-  aiProvider: '' | 'ollama' | 'openai';
-  aiEndpoint: string;
-  aiModel: string;
+  /** The built-in plugins that are on, by id (src/plugins/index.ts). Each is off until turned on. */
+  plugins: string[];
 }
 
 /** A PeerTube video file chosen by src-tauri/src/peertube.rs. */
@@ -237,6 +341,16 @@ export interface ListQuery {
   until?: number | null;
   /** Only feeds of this type inside the scope (the type icons above the list). */
   feedType?: FeedType | null;
+  /** Only articles in this language (the language menu above the list). */
+  language?: string | null;
+}
+
+/** How many articles in one language the scope holds (db::LanguageCount). */
+export interface LanguageCount {
+  /** A code from language.rs: "en", "ar", ..., "und" for Other. */
+  language: string;
+  total: number;
+  unread: number;
 }
 
 export interface FeedUpdated {
@@ -250,35 +364,31 @@ export interface RefreshProgress {
   total: number;
 }
 
-/** A stored AI brief, without its body (brief.rs). */
-export interface BriefInfo {
-  id: number;
-  createdAt: number;
+/** A tab that a plugin opens and shows (`UiPlugin.tabs[view]`). */
+export interface PluginTab {
+  id: string;
+  kind: 'plugin';
+  plugin: string;
+  view: string;
   title: string;
-  model: string;
+  /** Not opened again after a restart, such as a brief still being written. */
+  transient?: boolean;
+  data: Record<string, unknown>;
 }
 
-export interface BriefSource {
-  id: number;
-  feedId: number;
-  feed: string;
-  title: string;
-  published: number;
-}
-
-export interface Brief extends BriefInfo {
-  /** The article filter it was written from. */
-  query: ListQuery;
-  sections: { title: string; points: { text: string; sources: number[] }[] }[];
-  sources: BriefSource[];
-  articlesUsed: number;
-  articlesTotal: number;
-  seconds: number;
+/** A built-in plugin, for Settings → Plugins (src-tauri/src/plugins). */
+export interface PluginInfo {
+  id: string;
+  name: string;
+  description: string;
+  /** What it sends where. */
+  privacy: string;
+  on: boolean;
 }
 
 export type Tab =
   | { id: string; kind: 'main' }
-  | { id: string; kind: 'brief'; briefId: number | null; title: string; query?: ListQuery }
+  | PluginTab
   | { id: string; kind: 'article'; articleId: number; feedId: number | null; title: string }
   | { id: string; kind: 'web'; url: string; title: string };
 
@@ -314,6 +424,12 @@ export type Dialog =
   | { kind: 'settings'; section?: string }
   | { kind: 'shortcuts' }
   | { kind: 'date-range' }
+  | { kind: 'feed-health' }
+  /** Name a saved search: a new one from the list as it is (`id` null), or rename one. */
+  | { kind: 'save-search'; id: number | null; title: string }
+  | { kind: 'restore'; summary: BackupSummary }
+  | { kind: 'export-starred' }
+  | { kind: 'import-opml'; preview: ImportPreview }
   | {
       kind: 'confirm';
       title: string;

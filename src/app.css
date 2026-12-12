@@ -766,6 +766,28 @@ kbd {
 .tree-row.paused .row-label {
   color: var(--text-3);
 }
+/* "Add a feed to this folder", shown while the pointer is on the row. */
+.tree-row .row-add {
+  display: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  margin-right: -4px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-2);
+  flex: none;
+}
+.tree-row:hover .row-add,
+.tree-row .row-add:focus-visible {
+  display: grid;
+}
+.tree-row .row-add:hover {
+  background: var(--bg-press);
+  color: var(--text);
+}
 .tree-row .row-count {
   font-size: 11.5px;
   font-weight: 600;
@@ -849,6 +871,21 @@ kbd {
 }
 .article-toolbar .tool:disabled {
   opacity: 0.4;
+}
+/* Translate, and the arrow that opens its language menu, as one control. */
+.article-toolbar .split {
+  display: inline-flex;
+}
+.article-toolbar .split .tool:first-child {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  padding-right: 8px;
+}
+.article-toolbar .split .tool.more {
+  padding: 0 6px;
+  border-left-color: var(--border);
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
 }
 .article-toolbar .title-text {
   font-size: 12.5px;
@@ -995,6 +1032,18 @@ kbd {
   font-size: 11.5px;
   color: var(--text-3);
   background: var(--bg-muted);
+}
+.translation-note {
+  flex-wrap: wrap;
+  border-radius: 10px;
+}
+.translation-note .link {
+  font-size: inherit;
+}
+.original-title {
+  margin-top: 6px;
+  color: var(--text-3);
+  font-size: 14px;
 }
 .no-content {
   color: var(--text-3);

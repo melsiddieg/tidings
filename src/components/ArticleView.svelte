@@ -8,6 +8,8 @@
   import { player, isAudio } from '../lib/player.svelte';
   import { store } from '../lib/store.svelte';
   import type { ArticleDetail } from '../lib/types';
+  import { pluginsOn } from '../plugins';
+  import type { ArticleChange, ArticleExtension, ArticleHost, ArticlePart } from '../plugins/types';
   import { copyText, enclosureLabel, hostOf, isVideoFile, longTime, videoSource } from '../lib/util';
 
   let {
@@ -24,6 +26,41 @@
   let imagesOverride = $state<boolean | null>(null);
   let scroller: HTMLDivElement | undefined = $state();
   let token = 0;
+
+  // Plugins' parts of this view (src/plugins/types.ts), made again when a plugin
+  // is turned on or off.
+  const host: ArticleHost = {
+    get detail() {
+      return detail;
+    },
+    get loadImages() {
+      return loadImages;
+    },
+  };
+  let extensions = $state.raw<{ part: ArticlePart<ArticleExtension>; ext: ArticleExtension }[]>([]);
+  // A string, so that saving other settings does not make the extensions again.
+  const pluginIds = $derived(pluginsOn().map((p) => p.id).join(' '));
+  $effect(() => {
+    void pluginIds;
+    const made = untrack(() =>
+      pluginsOn().flatMap((p) => (p.article ? [{ part: p.article, ext: p.article.create(host) }] : [])),
+    );
+    extensions = made;
+    untrack(() => {
+      if (detail) for (const { ext } of made) ext.loaded(detail, 'article');
+    });
+    return () => {
+      for (const { ext } of made) ext.close();
+    };
+  });
+  // A plugin's title and text shown instead of the article's (a translation).
+  const pluginTitle = $derived(extensions.find((e) => e.ext.title)?.ext.title ?? null);
+  const replacing = $derived(extensions.find((e) => e.ext.replacesBody && e.part.Body));
+
+  /** Tells the plugins what the view shows now. */
+  function notify(d: ArticleDetail, change: ArticleChange) {
+    for (const { ext } of extensions) ext.loaded(d, change);
+  }
 
   const feed = $derived(detail ? store.feedById.get(detail.feedId) : undefined);
   const loadImages = $derived(imagesOverride ?? store.settings.loadImages);
@@ -45,7 +82,8 @@
       if (t !== token) return;
       detail = d;
       if (tabId) store.setTabTitle(tabId, d.title);
-      if (store.feedById.get(d.feedId)?.fullText && d.url) toggleFullText(true);
+      if (store.feedById.get(d.feedId)?.fullText && d.url) toggleFullText(true, 'article');
+      else notify(d, 'article');
     } catch (e) {
       if (t === token) error = errorText(e);
     } finally {
@@ -58,6 +96,7 @@
     untrack(() => {
       imagesOverride = null;
       fullLoading = false;
+      for (const { ext } of extensions) ext.leave();
       load(id);
       scroller?.scrollTo({ top: 0 });
     });
@@ -71,26 +110,37 @@
     untrack(() => {
       if (detail && imagesOverride === null) {
         api.article(detail.id, value, detail.showingFullText).then((d) => {
-          if (d.id === articleId) detail = d;
+          if (d.id !== articleId) return;
+          detail = d;
+          notify(d, 'images');
         });
       }
     });
   });
 
-  async function toggleFullText(force = false) {
+  /** Shows the full text, or the feed's text again. `force` (opening an article of a
+   *  feed set to load full text): load it, without an error if it fails. `change`
+   *  tells the plugins: the other text, or a new article. */
+  async function toggleFullText(force = false, change: ArticleChange = 'text') {
     if (!detail) return;
     const id = detail.id;
     if (detail.showingFullText && !force) {
       detail = await api.article(id, loadImages, false);
+      notify(detail, change);
       return;
     }
     if (!detail.url) return store.toast('This article has no link to load');
     fullLoading = true;
     try {
       const d = await api.fullText(id, loadImages);
-      if (d.id === articleId) detail = d;
+      if (d.id === articleId) {
+        detail = d;
+        notify(d, change);
+      }
     } catch (e) {
       if (!force) store.error(e);
+      // The feed's text stays.
+      else if (detail?.id === id) notify(detail, change);
     } finally {
       fullLoading = false;
     }
@@ -101,6 +151,7 @@
     imagesOverride = !loadImages;
     try {
       detail = await api.article(detail.id, imagesOverride, detail.showingFullText);
+      notify(detail, 'images');
     } catch (e) {
       store.error(e);
     }
@@ -160,6 +211,8 @@
       case 'delete':
         store.deleteArticle(detail.id);
         break;
+      default:
+        for (const { ext } of extensions) if (ext.command(name)) break;
     }
   }
 </script>
@@ -182,6 +235,9 @@
         <button class="icon-btn" class:active={loadImages} title={loadImages ? 'Hide images (I)' : 'Load images (I)'} onclick={toggleImages}>
           <Icon name={loadImages ? 'image' : 'image-off'} size={16} />
         </button>
+        {#each extensions as { part, ext } (part)}
+          {#if part.Tools}<part.Tools {ext} />{/if}
+        {/each}
       </div>
       <div class="group">
         {#if mode === 'preview'}
@@ -218,11 +274,12 @@
           </div>
           <h1 class="article-title" dir="auto">
             {#if detail.url}
-              <a href={detail.url} onclick={(e) => { e.preventDefault(); store.openExternal(detail?.url); }}>{detail.title}</a>
+              <a href={detail.url} onclick={(e) => { e.preventDefault(); store.openExternal(detail?.url); }}>{pluginTitle ?? detail.title}</a>
             {:else}
-              {detail.title}
+              {pluginTitle ?? detail.title}
             {/if}
           </h1>
+          {#if pluginTitle}<div class="original-title" dir="auto">{detail.title}</div>{/if}
           {#if detail.author}<div class="byline" dir="auto">By {detail.author}</div>{/if}
         </header>
 
@@ -274,7 +331,11 @@
           <div class="fulltext-note"><Icon name="book" size={13} /> Full article loaded from {hostOf(detail.url)}</div>
         {/if}
 
-        <ArticleBody html={detail.html} />
+        {#if replacing?.part.Body}
+          <replacing.part.Body ext={replacing.ext} />
+        {:else}
+          <ArticleBody html={detail.html} />
+        {/if}
 
         {#if !detail.html.trim()}
           <p class="no-content">This feed only sends a headline.
