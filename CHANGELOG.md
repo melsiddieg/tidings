@@ -5,6 +5,8 @@ All notable changes to Tidings are listed here. Versions follow
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-11
+
 ### Changed
 - AI briefs and translations are now the **Local AI** plugin, in the new Settings →
   Plugins section. Plugins are part of Tidings but do nothing until you turn them on;
@@ -14,6 +16,13 @@ All notable changes to Tidings are listed here. Versions follow
 - A backup no longer carries the model server and models: plugins and their settings
   stay as they are on this computer when you restore, and a backup never turns a
   plugin on.
+
+### Security
+- serde_json, which reads JSON Feeds, model server answers and backups, is updated
+  from 1.0.154 to 1.0.157. Before 1.0.157, crafted JSON could get past its nesting
+  limit and overflow the stack, which ends the app (RUSTSEC-2026-0650). The other two
+  advisories fixed in this update (RUSTSEC-2026-0649, RUSTSEC-2026-0659) do not
+  apply to the JSON Tidings reads.
 
 ## [0.16.2] - 2026-12-01
 
@@ -637,7 +646,8 @@ First release.
 - macOS 11+ (universal: Apple silicon and Intel).
 - Linux x86_64: `.deb`, `.rpm`, AppImage and a portable tarball (glibc 2.34+).
 
-[Unreleased]: https://github.com/melsiddieg/tidings/compare/v0.16.2...HEAD
+[Unreleased]: https://github.com/melsiddieg/tidings/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/melsiddieg/tidings/compare/v0.16.2...v0.17.0
 [0.16.2]: https://github.com/melsiddieg/tidings/compare/v0.16.1...v0.16.2
 [0.16.1]: https://github.com/melsiddieg/tidings/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/melsiddieg/tidings/compare/v0.15.1...v0.16.0
